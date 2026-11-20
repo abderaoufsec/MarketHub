@@ -139,6 +139,11 @@ INSTALLED_APPS = [
 
 MIDDLEWARE = [
     "django.middleware.security.SecurityMiddleware",
+    # WhiteNoise serves the collected admin/static assets directly from the
+    # app process on Render (which has no separate static host). It must sit
+    # immediately after SecurityMiddleware so static responses still receive
+    # the security headers.
+    "whitenoise.middleware.WhiteNoiseMiddleware",
     "corsheaders.middleware.CorsMiddleware",
     # Phase 9: the request id + the error envelope. It must wrap the whole
     # stack so a failure raised in *any* inner middleware still carries the
@@ -176,20 +181,56 @@ TEMPLATES = [
 
 WSGI_APPLICATION = "core.wsgi.application"
 
+
 # ---------------------------------------------------------------------------
 # Database
 # ---------------------------------------------------------------------------
-DATABASES = {
-    "default": {
-        "ENGINE": "django.db.backends.postgresql",
-        "NAME": env_str("DB_NAME", "markethub"),
-        "USER": env_str("DB_USER", "postgres"),
-        "PASSWORD": env_str("DB_PASSWORD"),
-        "HOST": env_str("DB_HOST", "localhost"),
-        "PORT": env_str("DB_PORT", "5432"),
-        "CONN_MAX_AGE": env_int("DB_CONN_MAX_AGE", 0),
-    }
-}
+# Production (Render + Neon) can be configured either with a single
+# ``DATABASE_URL`` (the connection string Neon hands you) or with the discrete
+# DB_* variables. Both paths end in the same PostgreSQL dictionary. SSL is
+# controlled by ``DB_SSLMODE`` (Neon requires ``require``); a ``sslmode`` query
+# parameter in DATABASE_URL wins over the variable.
+def _database_config() -> dict:
+    database_url = env_str("DATABASE_URL", "").strip()
+    if database_url:
+        from urllib.parse import parse_qs, unquote, urlparse
+
+        parsed = urlparse(database_url)
+        if parsed.scheme not in ("postgres", "postgresql"):
+            raise ImproperlyConfigured(
+                "DATABASE_URL must start with postgres:// or postgresql:// "
+                f"(got {parsed.scheme or 'no scheme'})."
+            )
+        query = parse_qs(parsed.query)
+        config = {
+            "ENGINE": "django.db.backends.postgresql",
+            "NAME": unquote(parsed.path.lstrip("/")) or env_str("DB_NAME", "markethub"),
+            "USER": unquote(parsed.username or env_str("DB_USER", "postgres")),
+            "PASSWORD": unquote(parsed.password or env_str("DB_PASSWORD")),
+            "HOST": parsed.hostname or env_str("DB_HOST", "localhost"),
+            "PORT": str(parsed.port or env_str("DB_PORT", "5432")),
+        }
+        sslmode = (query.get("sslmode") or [env_str("DB_SSLMODE", "")])[0]
+    else:
+        config = {
+            "ENGINE": "django.db.backends.postgresql",
+            "NAME": env_str("DB_NAME", "markethub"),
+            "USER": env_str("DB_USER", "postgres"),
+            "PASSWORD": env_str("DB_PASSWORD"),
+            "HOST": env_str("DB_HOST", "localhost"),
+            "PORT": env_str("DB_PORT", "5432"),
+        }
+        sslmode = env_str("DB_SSLMODE", "")
+
+    config["CONN_MAX_AGE"] = env_int("DB_CONN_MAX_AGE", 0)
+    if env_bool("DB_CONN_HEALTH_CHECKS", default=False):
+        config["CONN_HEALTH_CHECKS"] = True
+    if sslmode:
+        config.setdefault("OPTIONS", {})["sslmode"] = sslmode
+    return config
+
+
+DATABASES = {"default": _database_config()}
 
 # Custom User Model (declared exactly once)
 AUTH_USER_MODEL = "users.User"
@@ -248,7 +289,8 @@ def _https_settings(debug: bool) -> dict:
     }
 
 
-globals().update(_https_settings(DEBUG))
+_https = _https_settings(DEBUG)
+globals().update(_https)
 
 # Hardened regardless of DEBUG — none of these break plain-HTTP development.
 SECURE_CONTENT_TYPE_NOSNIFF = True
@@ -259,10 +301,14 @@ SESSION_COOKIE_SAMESITE = env_str("SESSION_COOKIE_SAMESITE", "Lax")
 # The frontend must be able to read `csrftoken` to echo it as X-CSRFToken
 # (double-submit). Only the JWT cookies below are HttpOnly.
 CSRF_COOKIE_HTTPONLY = False
-CSRF_COOKIE_SAMESITE = env_str("CSRF_COOKIE_SAMESITE", "Lax")
+CSRF_COOKIE_SAMESITE = env_str("CSRF_COOKIE_SAMESITE", "Lax" if DEBUG else "None")
 
-# Set when TLS terminates at a reverse proxy in front of the app.
-if env_bool("USE_X_FORWARDED_PROTO", default=False):
+# Set when TLS terminates at a reverse proxy in front of the app. Render (and
+# every other PaaS) terminates TLS at its edge and forwards
+# X-Forwarded-Proto: https, so production defaults to trusting that header —
+# without it Django would think the request is plain HTTP and SECURE_SSL_REDIRECT
+# would loop forever.
+if env_bool("USE_X_FORWARDED_PROTO", default=not DEBUG):
     SECURE_PROXY_SSL_HEADER = ("HTTP_X_FORWARDED_PROTO", "https")
 
 # Cross-origin cookie auth (Phase 7): the Next.js origin must be trusted for
@@ -273,8 +319,12 @@ CSRF_TRUSTED_ORIGINS = env_list(
 )
 
 # SameSite policy for the HttpOnly JWT cookies. `Lax` covers same-site setups
-# (www + api on one domain); a split-site deployment must set `None` (+ secure).
-AUTH_COOKIE_SAMESITE = env_str("AUTH_COOKIE_SAMESITE", "Lax")
+# (www + api on one domain). Vercel + Render is a split-site deployment
+# (app.vercel.app -> api.onrender.com), and a `Lax`/`Strict` cookie is never
+# sent on those cross-site requests, so production defaults to `None` — which
+# browsers only accept together with Secure (validated at the bottom of this
+# file, and true by default whenever DEBUG is off).
+AUTH_COOKIE_SAMESITE = env_str("AUTH_COOKIE_SAMESITE", "Lax" if DEBUG else "None")
 
 # ---------------------------------------------------------------------------
 # Password validation
@@ -319,9 +369,21 @@ LOCALE_PATHS = [BASE_DIR / "locale"]
 # ---------------------------------------------------------------------------
 # Static files (CSS, JavaScript, Images)
 # ---------------------------------------------------------------------------
-STATIC_URL = "static/"
-STATIC_ROOT = BASE_DIR / "staticfiles"
+STATIC_URL = env_str("STATIC_URL", "static/")
+STATIC_ROOT = Path(env_str("STATIC_ROOT", str(BASE_DIR / "staticfiles")))
 STATICFILES_DIRS = [BASE_DIR / "static"]
+
+# WhiteNoise serves these assets straight from the app process, which is what
+# Render's free tier needs (no separate static host). The compressed manifest
+# backend fingerprints every file, so a browser can cache an asset forever.
+# STATICFILES_STORAGE_BACKEND exists as an escape hatch: a project that adds a
+# hand-written template reference to a file WhiteNoise does not know about
+# would 500 on the missing manifest entry, and can fall back to
+# "whitenoise.storage.CompressedStaticFilesStorage" without a code change.
+STATICFILES_STORAGE_BACKEND = env_str(
+    "STATICFILES_STORAGE_BACKEND",
+    "whitenoise.storage.CompressedManifestStaticFilesStorage",
+)
 
 # -----------------------------------------------------------------------------
 # Media pipeline (Phase 14)
@@ -338,19 +400,49 @@ MEDIA_ROOT = Path(env_str("MEDIA_ROOT", str(BASE_DIR / "media")))
 MEDIA_STORAGE_BACKEND = env_str(
     "MEDIA_STORAGE_BACKEND", "django.core.files.storage.FileSystemStorage"
 )
+# Private uploads (identity documents) never share a bucket/path with public
+# listing media: a misconfigured ACL on the public bucket must not expose an
+# ID card. Locally they land in PRIVATE_MEDIA_ROOT, which DEBUG's media view
+# does NOT serve; in production the backend signs short-lived URLs instead.
+PRIVATE_MEDIA_ROOT = Path(env_str("PRIVATE_MEDIA_ROOT", str(BASE_DIR / "private_media")))
+PRIVATE_MEDIA_STORAGE_BACKEND = env_str(
+    "PRIVATE_MEDIA_STORAGE_BACKEND",
+    (
+        "apps.media.private.PrivateS3Storage"
+        if "s3" in MEDIA_STORAGE_BACKEND.lower()
+        else "apps.media.private.PrivateFileSystemStorage"
+    ),
+)
 STORAGES = {
     "default": {"BACKEND": MEDIA_STORAGE_BACKEND},
-    "staticfiles": {"BACKEND": "django.contrib.staticfiles.storage.StaticFilesStorage"},
+    "staticfiles": {"BACKEND": STATICFILES_STORAGE_BACKEND},
+    "private": {"BACKEND": PRIVATE_MEDIA_STORAGE_BACKEND},
 }
 
 AWS_STORAGE_BUCKET_NAME = env_str("AWS_STORAGE_BUCKET_NAME", "")
+# Identity documents must not live in the publicly-routed media bucket. Set
+# this to a second R2/S3 bucket that has NO public access; private reads are
+# signed. Leaving it empty with an S3 media backend is a startup error in
+# production (a document in the public bucket is public, whatever the app does).
+PRIVATE_AWS_STORAGE_BUCKET_NAME = env_str("PRIVATE_AWS_STORAGE_BUCKET_NAME", "")
 AWS_ACCESS_KEY_ID = env_str("AWS_ACCESS_KEY_ID", "")
 AWS_SECRET_ACCESS_KEY = env_str("AWS_SECRET_ACCESS_KEY", "")
 AWS_S3_REGION_NAME = env_str("AWS_S3_REGION_NAME", "")
 AWS_S3_ENDPOINT_URL = env_str("AWS_S3_ENDPOINT_URL", "")
 # CDN host that fronts the bucket (e.g. cdn.markethub.dz). Empty = bucket URL.
 AWS_S3_CUSTOM_DOMAIN = env_str("AWS_S3_CUSTOM_DOMAIN", "")
-AWS_S3_ADDRESSING_STYLE = env_str("AWS_S3_ADDRESSING_STYLE", "")
+AWS_S3_ADDRESSING_STYLE = env_str("AWS_S3_ADDRESSING_STYLE", "auto")
+# Cloudflare R2 (and every current S3 implementation) requires SigV4. Pinning
+# it avoids django-storages probing old regions for the legacy signature.
+AWS_S3_SIGNATURE_VERSION = env_str("AWS_S3_SIGNATURE_VERSION", "s3v4")
+# ``None`` means "let the bucket policy decide". Modern buckets (R2 included)
+# have ACLs disabled, where sending a canned ACL is an outright error.
+_acl = env_str("AWS_DEFAULT_ACL", "")
+AWS_DEFAULT_ACL = _acl or None
+# A year is safe: every filename is content-addressed (see apps/media).
+AWS_S3_OBJECT_PARAMETERS = {
+    "CacheControl": env_str("AWS_S3_CACHE_CONTROL", "public, max-age=31536000, immutable"),
+}
 # Public objects by default; turn on when the bucket is private and every
 # read must be a short-lived signed URL.
 AWS_QUERYSTRING_AUTH = env_bool("AWS_QUERYSTRING_AUTH", False)
@@ -681,3 +773,88 @@ LOGGING = {
         },
     },
 }
+
+# ---------------------------------------------------------------------------
+# Production configuration validation
+# ---------------------------------------------------------------------------
+# Everything above is deliberately forgiving so `manage.py` is pleasant to run
+# on a laptop. These checks are the opposite: with DEBUG off, a setting that
+# would silently break the deployed site (an empty ALLOWED_HOSTS, a cookie that
+# browsers will reject, an origin with a trailing slash that can never match)
+# stops the process at import time with a message naming the variable. Failing
+# to boot is better than booting into a login loop nobody can see.
+if not DEBUG:
+    _config_problems: list[str] = []
+
+    if not ALLOWED_HOSTS:
+        _config_problems.append(
+            "ALLOWED_HOSTS is empty. Set it to the Render hostname, e.g. "
+            "markethub-api.onrender.com."
+        )
+    elif "*" in ALLOWED_HOSTS:
+        _config_problems.append(
+            "ALLOWED_HOSTS contains '*'. List the real hostnames instead "
+            "(WildcardHostMiddleware-style catch-alls are not needed on Render)."
+        )
+
+    _samesite = AUTH_COOKIE_SAMESITE.strip().capitalize()
+    if _samesite == "None" and not _https["AUTH_COOKIE_SECURE"]:
+        _config_problems.append(
+            "AUTH_COOKIE_SAMESITE=None requires AUTH_COOKIE_SECURE=True; browsers "
+            "reject a cross-site cookie without Secure."
+        )
+    if _samesite not in ("Lax", "Strict", "None"):
+        _config_problems.append(
+            f"AUTH_COOKIE_SAMESITE={AUTH_COOKIE_SAMESITE!r} is not one of Lax, Strict, None."
+        )
+    if CSRF_COOKIE_SAMESITE.strip().capitalize() == "None" and not _https["CSRF_COOKIE_SECURE"]:
+        _config_problems.append(
+            "CSRF_COOKIE_SAMESITE=None requires CSRF_COOKIE_SECURE=True; the "
+            "browser would drop the CSRF cookie on cross-site requests."
+        )
+
+    for _label, _origins in (
+        ("CORS_ALLOWED_ORIGINS", CORS_ALLOWED_ORIGINS),
+        ("CSRF_TRUSTED_ORIGINS", CSRF_TRUSTED_ORIGINS),
+    ):
+        for _origin in _origins:
+            if _origin == "*" or "*" in _origin:
+                _config_problems.append(
+                    f"{_label} contains a wildcard ({_origin!r}); credentialed CORS "
+                    "cannot use wildcards."
+                )
+            if _origin.endswith("/"):
+                _config_problems.append(
+                    f"{_label} entry {_origin!r} ends with '/'. Origins have no path, "
+                    "so the trailing slash can never match."
+                )
+            if not _origin.startswith(("http://", "https://")):
+                _config_problems.append(
+                    f"{_label} entry {_origin!r} is missing its scheme (https://app.example.com)."
+                )
+
+    if _config_problems:
+        raise ImproperlyConfigured(
+            "MarketHub refuses to start with DEBUG=False and an unsafe or "
+            "unusable deployment configuration:\n  - "
+            + "\n  - ".join(_config_problems)
+            + "\n\nSee backend/.env.example and DEPLOYMENT.md."
+        )
+
+    if not CORS_ALLOWED_ORIGINS:
+        raise ImproperlyConfigured(
+            "CORS_ALLOWED_ORIGINS is empty with DEBUG=False: the Vercel frontend "
+            "could not call this API. Set it to the deployed frontend origin."
+        )
+
+    _s3_media = "s3" in MEDIA_STORAGE_BACKEND.lower()
+    _private_s3 = "privates3storage" in PRIVATE_MEDIA_STORAGE_BACKEND.lower()
+    if _s3_media and _private_s3 and not PRIVATE_AWS_STORAGE_BUCKET_NAME:
+        raise ImproperlyConfigured(
+            "MEDIA_STORAGE_BACKEND uses S3/R2 but PRIVATE_AWS_STORAGE_BUCKET_NAME "
+            "is empty: identity documents would be written into the public "
+            "listing bucket, where the r2.dev/CDN host serves them to anyone. "
+            "Create a second bucket with public access disabled and set its "
+            "name here (or set PRIVATE_MEDIA_STORAGE_BACKEND explicitly if you "
+            "really accept that exposure)."
+        )

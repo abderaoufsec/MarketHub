@@ -26,7 +26,7 @@ from dataclasses import dataclass, field
 
 from django.conf import settings
 from django.core.files.base import ContentFile
-from django.core.files.storage import default_storage
+from django.core.files.storage import default_storage, storages
 from django.utils.module_loading import import_string
 from PIL import Image as PILImage
 from PIL import ImageDraw, ImageFont, ImageOps, UnidentifiedImageError
@@ -260,6 +260,54 @@ def process(raw: bytes, *, original_name: str = "") -> ProcessedImage:
         lqip=lqip,
         variants=variants,
     )
+
+
+def process_private(
+    raw: bytes,
+    *,
+    original_name: str = "",
+    prefix: str = "verification",
+) -> dict:
+    """Validate and store one *private* image; return its metadata.
+
+    Same gate as :func:`process` (magic bytes, size, dimensions, scanner) and
+    the same EXIF strip, but no public variants, no watermark and no
+    content-addressed public path: a single re-encoded JPEG written through
+    the ``private`` storage alias. The caller stores the returned ``name`` on
+    the model field.
+    """
+    image, _mime = _open_and_validate(raw, original_name=original_name)
+    image = ImageOps.exif_transpose(image) or image
+    if image.mode != "RGB":
+        image = image.convert("RGB")
+
+    width, height = image.size
+    buffer = io.BytesIO()
+    image.save(buffer, format="JPEG", quality=88, optimize=True)
+    data = buffer.getvalue()
+
+    storage = storages["private"]
+    name = storage.save(f"{prefix}/{uuid.uuid4().hex}.jpg", ContentFile(data))
+
+    return {
+        "name": name,
+        "mime_type": "image/jpeg",
+        "size_bytes": len(data),
+        "width": width,
+        "height": height,
+        "checksum": hashlib.sha256(raw).hexdigest(),
+    }
+
+
+def delete_private_file(name: str) -> None:
+    """Best-effort removal of a private object (resubmission/rejection)."""
+    if not name:
+        return
+    try:
+        storages["private"].delete(name)
+    except OSError:
+        # A missing object is the state we wanted anyway.
+        return
 
 
 def delete_files(image) -> None:
