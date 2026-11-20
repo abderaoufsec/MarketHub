@@ -26,7 +26,13 @@ class SellerVerificationAdmin(admin.ModelAdmin):
     list_filter = ("kind", "status", "submitted_at")
     search_fields = ("user__email", "user__phone_number", "document_number", "nif_number")
     raw_id_fields = ("user", "document_image", "selfie_image", "store", "reviewed_by")
-    readonly_fields = ("submitted_at", "updated_at", "reviewed_at")
+    readonly_fields = (
+        "submitted_at",
+        "updated_at",
+        "reviewed_at",
+        "document_file",
+        "selfie_file",
+    )
     actions = ["approve_verifications", "reject_verifications"]
 
     def approve_verifications(self, request, queryset):

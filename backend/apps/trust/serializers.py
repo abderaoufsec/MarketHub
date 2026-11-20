@@ -34,6 +34,9 @@ class VerificationCreateSerializer(serializers.Serializer):
         required=False,
         allow_null=True,
     )
+    #: Private upload (multipart). Never enters the public media bucket.
+    document_upload = serializers.FileField(required=False, write_only=True)
+    selfie_upload = serializers.FileField(required=False, write_only=True)
     document_type = serializers.CharField(max_length=32, required=False, default="ID_CARD")
     document_number = serializers.CharField(
         max_length=64, required=False, allow_blank=True, default=""
@@ -48,9 +51,9 @@ class VerificationCreateSerializer(serializers.Serializer):
                 raise serializers.ValidationError(
                     {field.replace("_image", "_image_id"): "That image does not belong to you."}
                 )
-        if attrs.get("document_image") is None:
+        if attrs.get("document_image") is None and attrs.get("document_upload") is None:
             raise serializers.ValidationError(
-                {"document_image_id": "Upload a photo of your ID or passport."}
+                {"document_upload": "Upload a photo of your ID or passport."}
             )
         return attrs
 
@@ -62,6 +65,7 @@ class StoreVerificationCreateSerializer(serializers.Serializer):
         required=False,
         allow_null=True,
     )
+    document_upload = serializers.FileField(required=False, write_only=True)
     document_type = serializers.CharField(
         max_length=32, required=False, default="COMMERCIAL_REGISTER"
     )
@@ -93,6 +97,8 @@ class VerificationSerializer(serializers.ModelSerializer):
     kind_label = serializers.SerializerMethodField()
     document_image = ImageSerializer(read_only=True)
     selfie_image = ImageSerializer(read_only=True)
+    document_file_url = serializers.SerializerMethodField()
+    selfie_file_url = serializers.SerializerMethodField()
     store_name = serializers.CharField(source="store.store_name", read_only=True, allow_null=True)
 
     class Meta:
@@ -109,6 +115,8 @@ class VerificationSerializer(serializers.ModelSerializer):
             "nif_number",
             "document_image",
             "selfie_image",
+            "document_file_url",
+            "selfie_file_url",
             "store",
             "store_name",
             "submitted_at",
@@ -117,6 +125,20 @@ class VerificationSerializer(serializers.ModelSerializer):
             "rejection_reason",
         ]
         read_only_fields = fields
+
+    def _private_url(self, obj, kind: str) -> str:
+        # Only moderators may see the documents; exposing a URL to the owner
+        # would be pointless (the download endpoint is staff-only).
+        request = self.context.get("request")
+        if request is None or not request.user.is_staff:
+            return ""
+        return obj.document_url if kind == "document" else obj.selfie_url
+
+    def get_document_file_url(self, obj) -> str:
+        return self._private_url(obj, "document")
+
+    def get_selfie_file_url(self, obj) -> str:
+        return self._private_url(obj, "selfie")
 
     def get_status_label(self, obj) -> str:
         return choice_label(VerificationStatus.choices, obj.status)

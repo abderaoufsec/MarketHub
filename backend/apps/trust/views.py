@@ -2,12 +2,17 @@
 
 from __future__ import annotations
 
+import mimetypes
+import posixpath
+
 from django.contrib.auth import get_user_model
+from django.core.files.storage import storages
 from django.db.models import Q
+from django.http import FileResponse
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
 from drf_spectacular.types import OpenApiTypes
-from drf_spectacular.utils import extend_schema
+from drf_spectacular.utils import OpenApiParameter, extend_schema
 from rest_framework import status
 from rest_framework.permissions import AllowAny, IsAdminUser, IsAuthenticated
 from rest_framework.response import Response
@@ -198,6 +203,38 @@ class AdminVerificationActionView(APIView):
             reason=payload.validated_data.get("reason", ""),
         )
         return Response(VerificationSerializer(verification, context={"request": request}).data)
+
+
+class PrivateDocumentView(APIView):
+    """Staff-only download for a private verification document.
+
+    Local private files are not under ``MEDIA_ROOT`` and the S3 bucket is not
+    public, so this view (or a short-lived signed URL) is the only way to read
+    one. Path traversal is rejected before any storage call.
+    """
+
+    permission_classes = [IsAdminUser]
+
+    @extend_schema(
+        parameters=[OpenApiParameter("name", str, OpenApiParameter.PATH)],
+        responses={200: OpenApiTypes.BINARY},
+    )
+    def get(self, request, name):
+        normalized = posixpath.normpath(name)
+        if not name or normalized.startswith(("..", "/")) or ".." in normalized.split("/"):
+            raise ApiError("Not found.", code="not_found", status_code=404)
+
+        try:
+            handle = storages["private"].open(normalized, "rb")
+        except Exception:  # missing object or unreadable bucket
+            raise ApiError("Not found.", code="not_found", status_code=404) from None
+
+        content_type = mimetypes.guess_type(normalized)[0] or "application/octet-stream"
+        response = FileResponse(handle, content_type=content_type)
+        response["Content-Disposition"] = f'inline; filename="{posixpath.basename(normalized)}"'
+        response["X-Content-Type-Options"] = "nosniff"
+        response["Cache-Control"] = "private, no-store"
+        return response
 
 
 class AdminReportListView(APIView):
