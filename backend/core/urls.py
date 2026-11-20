@@ -8,6 +8,8 @@ from drf_spectacular.views import (
     SpectacularSwaggerView,
 )
 
+from core.views import healthz
+
 # The whole API, mounted once under /api/v1/ (core/versioning.py). Deliberately
 # a *literal* segment rather than a `<str:version>` kwarg: DRF hands URL kwargs
 # to every view, and ~40 of them are function-based `@api_view`s that would all
@@ -34,6 +36,8 @@ API_V1_URLPATTERNS = [
 
 urlpatterns = [
     path("admin/", admin.site.urls),
+    # Render's health probe. Not under /api/ so it survives API versioning.
+    path("healthz/", healthz, name="healthz"),
     # Machine-readable docs (Phase 9). They are deliberately *outside* the
     # versioned prefix: the contract for v1 is described by /api/schema/.
     path("api/schema/", SpectacularAPIView.as_view(), name="schema"),

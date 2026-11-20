@@ -1,0 +1,19 @@
+* text=auto eol=lf
+
+# Shell scripts are executed by bash on Render's Linux image; CRLF would make
+# the shebang line fail with "bad interpreter".
+*.sh text eol=lf
+
+# Windows-only helpers stay CRLF.
+*.bat text eol=crlf
+*.ps1 text eol=crlf
+
+# Binary assets.
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.webp binary
+*.gif binary
+*.ico binary
+*.woff binary
+*.woff2 binary
