@@ -19,21 +19,55 @@ const SAFE_METHODS = new Set(['get', 'head', 'options', 'trace'])
 const SESSION_HINT = 'mh_session'
 
 /**
- * Make sure the readable double-submit `csrftoken` cookie exists and return
- * it. Unsafe requests must echo it as `X-CSRFToken`: cookie-authenticated
- * writes are CSRF-checked server side (the browser would attach the JWT
- * cookie automatically otherwise).
+ * Make sure a usable double-submit CSRF token is available and return it.
+ *
+ * Same-site development can read the `csrftoken` cookie directly. In the
+ * deployed split-site setup (Vercel frontend, Render API) that cookie belongs
+ * to the API origin, so JavaScript cannot read it; the backend therefore also
+ * returns the token in the `/auth/csrf/` (and login) response body, and we
+ * keep it in memory for the rest of the tab's lifetime.
  */
-async function ensureCsrfToken() {
-  const existing = Cookies.get('csrftoken')
-  if (existing) return existing
+let csrfTokenCache = null
+
+function rememberCsrfToken(token) {
+  if (typeof token === 'string' && token) csrfTokenCache = token
+  return csrfTokenCache
+}
+
+/** Forget the cached token (logout, or a test that simulates a fresh tab). */
+export function clearCsrfTokenCache() {
+  csrfTokenCache = null
+}
+
+async function ensureCsrfToken({ force = false } = {}) {
+  const cookie = Cookies.get('csrftoken')
+  if (cookie) rememberCsrfToken(cookie)
+  if (!force && csrfTokenCache) return csrfTokenCache
   try {
-    await axios.get(`${API_URL}/auth/csrf/`, { withCredentials: true })
+    const { data } = await axios.get(`${API_URL}/auth/csrf/`, {
+      withCredentials: true,
+    })
+    rememberCsrfToken(data?.csrfToken)
   } catch {
     // Best effort: anonymous endpoints don't need CSRF anyway. A cookie-
-    // authenticated write will fail loudly with 403 if the cookie is missing.
+    // authenticated write will fail loudly with 403 if no token was issued.
   }
-  return Cookies.get('csrftoken')
+  return csrfTokenCache || Cookies.get('csrftoken') || null
+}
+
+/** POST that accepts either JSON or multipart FormData. */
+function postWrite(url, data, config = {}) {
+  if (typeof FormData !== 'undefined' && data instanceof FormData) {
+    return api.post(url, data, {
+      ...config,
+      // Let the browser set the multipart boundary.
+      headers: {
+        ...(config.headers || {}),
+        'Content-Type': 'multipart/form-data',
+      },
+    })
+  }
+  return api.post(url, data, config)
 }
 
 // Request interceptor: attach the CSRF header on unsafe methods. The JWTs
@@ -63,7 +97,12 @@ api.interceptors.request.use(async (config) => {
 // Only attempted when the session hint says someone is logged in, so public
 // pages for anonymous visitors never trigger a refresh round-trip.
 api.interceptors.response.use(
-  (response) => response,
+  (response) => {
+    // Sign-in rotates the CSRF token; the body carries the new value so the
+    // cross-site frontend can keep echoing it.
+    rememberCsrfToken(response.data?.csrfToken)
+    return response
+  },
   async (error) => {
     const originalRequest = error.config
 
@@ -105,7 +144,12 @@ export const authAPI = {
   register: (data) => api.post('/auth/register/', data),
   login: (data) => api.post('/auth/login/', data),
   // Blacklists the refresh cookie and clears the HttpOnly pair server side.
-  logout: () => api.post('/auth/logout/', {}),
+  logout: () =>
+    api.post('/auth/logout/', {}).then((response) => {
+      // The next session bootstraps a fresh CSRF token.
+      clearCsrfTokenCache()
+      return response
+    }),
   // Phase 8: the backend route is /verify-email/<uidb64>/<token>/ — both
   // parts are path segments (the old single-token call 404'd on every link).
   verifyEmail: (uidb64, token) =>
@@ -269,10 +313,12 @@ export const trustAPI = {
   // Derived from approved verification rows, never a mutable user flag.
   reputation: (userId) => api.get(`/trust/sellers/${userId}/reputation/`),
   // Seller-facing verification: submit an ID / commercial register and read
-  // the current status (PENDING / APPROVED / REJECTED + reason).
+  // the current status (PENDING / APPROVED / REJECTED + reason). Identity
+  // documents are sent as multipart to the private storage endpoint; they
+  // never pass through the public listing-media bucket.
   myVerifications: () => api.get('/trust/verification/'),
-  submitIdentity: (data) => api.post('/trust/verification/', data),
-  submitStore: (data) => api.post('/trust/store-verification/', data),
+  submitIdentity: (data) => postWrite('/trust/verification/', data),
+  submitStore: (data) => postWrite('/trust/store-verification/', data),
   // Appeals: a rejected listing, a hidden review or a suspended account.
   appeals: () => api.get('/trust/appeals/'),
   createAppeal: (data) => api.post('/trust/appeals/', data),

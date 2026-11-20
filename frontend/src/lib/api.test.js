@@ -10,7 +10,7 @@ import AxiosMockAdapter from 'axios-mock-adapter'
 import Cookies from 'js-cookie'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
-import api, { authAPI, cartAPI, productsAPI } from './api'
+import api, { authAPI, cartAPI, clearCsrfTokenCache, productsAPI } from './api'
 
 // The base URL (…/api/v1 since Phase 9) comes from NEXT_PUBLIC_API_URL; these
 // absolute URLs are the two calls that go around the shared axios instance.
@@ -23,6 +23,10 @@ let axiosMock // mocks bare axios (the csrf bootstrap + refresh calls)
 beforeEach(() => {
   // `axios-mock-adapter` restores the adapter on restore(), so each test gets
   // a clean slate without leaking handlers into the next one.
+  Cookies.remove('csrftoken')
+  // The interceptor caches the token in memory (cross-site cookies cannot be
+  // read), so a "fresh tab" needs an explicit reset between tests.
+  clearCsrfTokenCache()
   apiMock = new AxiosMockAdapter(api)
   axiosMock = new AxiosMockAdapter(axios)
 })
@@ -68,6 +72,17 @@ describe('request interceptor — CSRF, never Authorization', () => {
 
     expect(axiosMock.history.get[0].url).toBe(CSRF_URL)
     expect(apiMock.history.post[0].headers['X-CSRFToken']).toBe('from-server')
+  })
+
+  it('uses the token returned in the body when the cookie is unreadable', async () => {
+    // Cross-site deployment: the API's csrftoken cookie belongs to another
+    // origin, so only the JSON body is available to JavaScript.
+    axiosMock.onGet(CSRF_URL).reply(200, { csrfToken: 'body-token' })
+    apiMock.onPost('/orders/cart/add/').reply(201, {})
+
+    await api.post('/orders/cart/add/', { product_id: 1 })
+
+    expect(apiMock.history.post[0].headers['X-CSRFToken']).toBe('body-token')
   })
 
   it('leaves safe GETs alone (no CSRF header, no bootstrap)', async () => {

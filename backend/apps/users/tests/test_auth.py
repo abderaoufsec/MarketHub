@@ -117,6 +117,9 @@ def test_login_returns_user_and_httponly_cookies(api_client):
     # Readable session flag + primed CSRF cookie for the SPA's first write.
     assert response.cookies["mh_session"].value == "1"
     assert "csrftoken" in response.cookies
+    # The token is also in the body: a cross-site frontend cannot read the
+    # API-origin cookie, so this is how it obtains the value to echo.
+    assert len(response.data["csrfToken"]) == 64  # unmasked token; cookie holds the masked secret
 
 
 def test_cookie_session_can_call_profile(api_client):
@@ -287,6 +290,8 @@ def test_csrf_endpoint_sets_the_cookie(api_client):
 
     assert response.status_code == 200
     assert "csrftoken" in response.cookies
+    # Body copy for cross-site clients (the cookie is unreadable there).
+    assert len(response.data["csrfToken"]) == 64  # unmasked token; cookie holds the masked secret
 
 
 # ---------------------------------------------------------------------------
