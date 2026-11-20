@@ -56,12 +56,35 @@ function optionalBool(name, fallback) {
 }
 
 /** Base URL of the Django API, e.g. `http://localhost:8000/api/v1`. Required. */
-export const API_URL = requiredString('NEXT_PUBLIC_API_URL')
+function absoluteUrl(name, value, { versioned = false } = {}) {
+  let url
+  try {
+    url = new URL(value)
+  } catch {
+    fail(name, `must be an absolute URL (got "${value}")`)
+  }
+  if (url.protocol !== 'http:' && url.protocol !== 'https:') {
+    fail(name, `must use http:// or https:// (got "${value}")`)
+  }
+  if (versioned && !/\/api\/v\d+\/?$/.test(url.pathname)) {
+    fail(
+      name,
+      `must include the API version segment, e.g. https://api.example.com/api/v1 (got "${value}")`
+    )
+  }
+  return value.replace(/\/+$/, '')
+}
+
+export const API_URL = absoluteUrl(
+  'NEXT_PUBLIC_API_URL',
+  requiredString('NEXT_PUBLIC_API_URL'),
+  { versioned: true }
+)
 
 /** Public origin of this site, used for canonical/OG tags (Phase 26). */
-export const SITE_URL = optionalString(
+export const SITE_URL = absoluteUrl(
   'NEXT_PUBLIC_SITE_URL',
-  'http://localhost:3000'
+  optionalString('NEXT_PUBLIC_SITE_URL', 'http://localhost:3000')
 )
 
 /** Brand name shown in the header, titles and the footer. */
