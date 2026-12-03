@@ -2,15 +2,16 @@
  * Axios client interceptors (Phase 7 — HttpOnly cookie session):
  *  - unsafe methods must echo the readable `csrftoken` cookie as `X-CSRFToken`
  *  - no `Authorization` header ever: the JWTs live in HttpOnly cookies
- *  - on 401 with a session hint, the cookie refresh runs once and retries —
- *    or the user is sent to /login when the refresh itself fails.
+ *  - on 401 the cookie refresh runs once and retries — or the user is sent to
+ *    /login when the refresh itself fails. The bootstrap profile probe and
+ *    auth endpoints that reject credentials opt out of the redirect.
  */
 import axios from 'axios'
 import AxiosMockAdapter from 'axios-mock-adapter'
 import Cookies from 'js-cookie'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
-import api, { authAPI, cartAPI, productsAPI } from './api'
+import api, { authAPI, cartAPI, clearCsrfTokenCache, productsAPI } from './api'
 
 // The base URL (…/api/v1 since Phase 9) comes from NEXT_PUBLIC_API_URL; these
 // absolute URLs are the two calls that go around the shared axios instance.
@@ -23,6 +24,10 @@ let axiosMock // mocks bare axios (the csrf bootstrap + refresh calls)
 beforeEach(() => {
   // `axios-mock-adapter` restores the adapter on restore(), so each test gets
   // a clean slate without leaking handlers into the next one.
+  Cookies.remove('csrftoken')
+  // The interceptor caches the token in memory (cross-site cookies cannot be
+  // read), so a "fresh tab" needs an explicit reset between tests.
+  clearCsrfTokenCache()
   apiMock = new AxiosMockAdapter(api)
   axiosMock = new AxiosMockAdapter(axios)
 })
@@ -35,7 +40,6 @@ afterEach(() => {
 
 describe('request interceptor — CSRF, never Authorization', () => {
   it('sends no Authorization header (tokens are HttpOnly)', async () => {
-    Cookies.set('mh_session', '1')
     apiMock.onGet('/orders/').reply(200, [])
 
     await api.get('/orders/')
@@ -70,6 +74,17 @@ describe('request interceptor — CSRF, never Authorization', () => {
     expect(apiMock.history.post[0].headers['X-CSRFToken']).toBe('from-server')
   })
 
+  it('uses the token returned in the body when the cookie is unreadable', async () => {
+    // Cross-site deployment: the API's csrftoken cookie belongs to another
+    // origin, so only the JSON body is available to JavaScript.
+    axiosMock.onGet(CSRF_URL).reply(200, { csrfToken: 'body-token' })
+    apiMock.onPost('/orders/cart/add/').reply(201, {})
+
+    await api.post('/orders/cart/add/', { product_id: 1 })
+
+    expect(apiMock.history.post[0].headers['X-CSRFToken']).toBe('body-token')
+  })
+
   it('leaves safe GETs alone (no CSRF header, no bootstrap)', async () => {
     Cookies.set('csrftoken', 'csrf-abc')
     apiMock.onGet('/orders/').reply(200, [])
@@ -83,7 +98,6 @@ describe('request interceptor — CSRF, never Authorization', () => {
 
 describe('response interceptor — cookie session refresh', () => {
   it('refreshes the cookie session and retries the original request once', async () => {
-    Cookies.set('mh_session', '1')
     Cookies.set('csrftoken', 'csrf-abc')
 
     apiMock.onGet('/orders/').replyOnce(401)
@@ -104,7 +118,6 @@ describe('response interceptor — cookie session refresh', () => {
   })
 
   it('gives up after one retry to avoid infinite loops', async () => {
-    Cookies.set('mh_session', '1')
     Cookies.set('csrftoken', 'csrf-abc')
 
     apiMock.onGet('/orders/').reply(401)
@@ -118,8 +131,7 @@ describe('response interceptor — cookie session refresh', () => {
     expect(apiMock.history.get).toHaveLength(2)
   })
 
-  it('clears the session hint and redirects to /login when refresh fails', async () => {
-    Cookies.set('mh_session', '1')
+  it('redirects to /login when refresh fails', async () => {
     Cookies.set('csrftoken', 'csrf-abc')
 
     apiMock.onGet('/orders/').reply(401)
@@ -136,7 +148,6 @@ describe('response interceptor — cookie session refresh', () => {
 
     await expect(api.get('/orders/')).rejects.toBeTruthy()
 
-    expect(Cookies.get('mh_session')).toBeUndefined()
     expect(locationMock.href).toBe('/login')
 
     vi.unstubAllGlobals()
@@ -161,14 +172,48 @@ describe('response interceptor — cookie session refresh', () => {
     expect(apiMock.history.get).toHaveLength(1)
   })
 
-  it('does not attempt a refresh without the session hint', async () => {
-    // anonymous visitor: no `mh_session` flag
-    apiMock.onGet('/orders/').reply(401)
+  it('attempts a refresh without any readable session hint (cross-site)', async () => {
+    // The API's `mh_session` cookie is unreadable on the frontend origin in
+    // production, so a 401 must still try the HttpOnly refresh cookie.
+    Cookies.set('csrftoken', 'csrf-abc')
+    apiMock.onGet('/orders/').replyOnce(401)
+    apiMock.onGet('/orders/').reply(200, [{ id: 1 }])
+    axiosMock.onPost(REFRESH_URL).reply(200, { detail: 'Session refreshed' })
 
-    await expect(api.get('/orders/')).rejects.toMatchObject({
-      response: { status: 401 },
+    const response = await api.get('/orders/')
+
+    expect(response.status).toBe(200)
+    expect(axiosMock.history.post[0].url).toBe(REFRESH_URL)
+  })
+
+  it('does not refresh when the credentials themselves were rejected', async () => {
+    apiMock.onPost('/auth/login/').reply(401, {
+      code: 'invalid_credentials',
+      message: 'Invalid credentials.',
     })
+
+    await expect(
+      authAPI.login({ email: 'x@y.z', password: 'wrong' })
+    ).rejects.toMatchObject({ response: { status: 401 } })
+
     expect(axiosMock.history.post).toHaveLength(0)
+    expect(apiMock.history.post).toHaveLength(1)
+  })
+
+  it('keeps the bootstrap probe silent when refresh fails', async () => {
+    Cookies.set('csrftoken', 'csrf-abc')
+    apiMock.onGet('/auth/profile/').reply(401)
+    axiosMock.onPost(REFRESH_URL).reply(401, { code: 'token_invalid' })
+
+    const locationMock = { href: 'http://localhost/' }
+    vi.stubGlobal('location', locationMock)
+
+    await expect(
+      api.get('/auth/profile/', { skipAuthRedirect: true })
+    ).rejects.toBeTruthy()
+
+    expect(locationMock.href).toBe('http://localhost/')
+    vi.unstubAllGlobals()
   })
 })
 

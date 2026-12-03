@@ -19,13 +19,13 @@ const withNextIntl = createNextIntlPlugin('./src/i18n/request.js')
  * components/common/SafeImage.js), but `https://**` is no longer an open
  * proxy: an arbitrary host can never be resized through our server.
  */
-function mediaPattern(raw) {
+function mediaPattern(raw, pathname) {
   try {
     const url = new URL(raw)
     const pattern = {
       protocol: url.protocol.replace(':', ''),
       hostname: url.hostname,
-      pathname: '/media/**',
+      pathname,
     }
     if (url.port) pattern.port = url.port
     return pattern
@@ -37,13 +37,16 @@ function mediaPattern(raw) {
 const remotePatterns = []
 const apiUrl = process.env.NEXT_PUBLIC_API_URL
 if (apiUrl) {
-  const pattern = mediaPattern(apiUrl)
+  // Development serves uploads from Django's `/media/` view on the API origin.
+  const pattern = mediaPattern(apiUrl, '/media/**')
   if (pattern) remotePatterns.push(pattern)
 }
 for (const host of (process.env.NEXT_PUBLIC_MEDIA_HOSTS || '').split(',')) {
   const trimmed = host.trim()
   if (!trimmed) continue
-  const pattern = mediaPattern(trimmed.endsWith('/') ? trimmed : `${trimmed}/`)
+  // A bucket/CDN serves object keys directly (`/listings/<hash>/card.webp`),
+  // possibly under a path prefix, so everything on that host is optimisable.
+  const pattern = mediaPattern(trimmed, '/**')
   if (pattern) remotePatterns.push(pattern)
 }
 if (remotePatterns.length === 0) {

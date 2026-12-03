@@ -13,27 +13,102 @@ const api = axios.create({
 })
 
 const SAFE_METHODS = new Set(['get', 'head', 'options', 'trace'])
-// Readable session flag set by the backend next to the HttpOnly JWT cookies.
-// The tokens themselves are unreadable by design (Phase 7); this only tells
-// the client whether a session restore is worth attempting.
-const SESSION_HINT = 'mh_session'
+// Endpoints whose 401 means "the submitted credentials are wrong", not "the
+// access token expired". Refreshing after a failed login would mask the real
+// error (invalid_credentials) with a refresh failure.
+const AUTH_NO_REFRESH = new Set([
+  '/auth/login/',
+  '/auth/register/',
+  '/auth/verify-email/resend/',
+  '/auth/password/forgot/',
+  '/auth/password/reset/',
+  '/auth/phone/otp/',
+  '/auth/phone/login/',
+  '/auth/phone/reset/',
+  '/auth/social/',
+])
+
+function shouldAttemptRefresh(config) {
+  if (!config || config.skipAuthRefresh) return false
+  const url = config.url || ''
+  if (AUTH_NO_REFRESH.has(url)) return false
+  if (url.startsWith('/auth/verify-email/')) return false
+  return true
+}
+
+// One refresh at a time: the backend rotates and blacklists the refresh token,
+// so concurrent 401s must share the same rotation.
+let refreshPromise = null
+
+function refreshSession() {
+  if (!refreshPromise) {
+    refreshPromise = (async () => {
+      const csrf = await ensureCsrfToken()
+      await axios.post(
+        `${API_URL}/auth/token/refresh/`,
+        {},
+        {
+          withCredentials: true,
+          headers: csrf ? { 'X-CSRFToken': csrf } : {},
+        }
+      )
+    })().finally(() => {
+      refreshPromise = null
+    })
+  }
+  return refreshPromise
+}
 
 /**
- * Make sure the readable double-submit `csrftoken` cookie exists and return
- * it. Unsafe requests must echo it as `X-CSRFToken`: cookie-authenticated
- * writes are CSRF-checked server side (the browser would attach the JWT
- * cookie automatically otherwise).
+ * Make sure a usable double-submit CSRF token is available and return it.
+ *
+ * Same-site development can read the `csrftoken` cookie directly. In the
+ * deployed split-site setup (Vercel frontend, Render API) that cookie belongs
+ * to the API origin, so JavaScript cannot read it; the backend therefore also
+ * returns the token in the `/auth/csrf/` (and login) response body, and we
+ * keep it in memory for the rest of the tab's lifetime.
  */
-async function ensureCsrfToken() {
-  const existing = Cookies.get('csrftoken')
-  if (existing) return existing
+let csrfTokenCache = null
+
+function rememberCsrfToken(token) {
+  if (typeof token === 'string' && token) csrfTokenCache = token
+  return csrfTokenCache
+}
+
+/** Forget the cached token (logout, or a test that simulates a fresh tab). */
+export function clearCsrfTokenCache() {
+  csrfTokenCache = null
+}
+
+async function ensureCsrfToken({ force = false } = {}) {
+  const cookie = Cookies.get('csrftoken')
+  if (cookie) rememberCsrfToken(cookie)
+  if (!force && csrfTokenCache) return csrfTokenCache
   try {
-    await axios.get(`${API_URL}/auth/csrf/`, { withCredentials: true })
+    const { data } = await axios.get(`${API_URL}/auth/csrf/`, {
+      withCredentials: true,
+    })
+    rememberCsrfToken(data?.csrfToken)
   } catch {
     // Best effort: anonymous endpoints don't need CSRF anyway. A cookie-
-    // authenticated write will fail loudly with 403 if the cookie is missing.
+    // authenticated write will fail loudly with 403 if no token was issued.
   }
-  return Cookies.get('csrftoken')
+  return csrfTokenCache || Cookies.get('csrftoken') || null
+}
+
+/** POST that accepts either JSON or multipart FormData. */
+function postWrite(url, data, config = {}) {
+  if (typeof FormData !== 'undefined' && data instanceof FormData) {
+    return api.post(url, data, {
+      ...config,
+      // Let the browser set the multipart boundary.
+      headers: {
+        ...(config.headers || {}),
+        'Content-Type': 'multipart/form-data',
+      },
+    })
+  }
+  return api.post(url, data, config)
 }
 
 // Request interceptor: attach the CSRF header on unsafe methods. The JWTs
@@ -60,36 +135,41 @@ api.interceptors.request.use(async (config) => {
 })
 
 // Response interceptor: on 401, rotate the refresh cookie once and retry.
-// Only attempted when the session hint says someone is logged in, so public
-// pages for anonymous visitors never trigger a refresh round-trip.
+// The `mh_session` cookie cannot be used as a gate: it belongs to the API
+// origin in the deployed split-site setup and is invisible to this origin.
+// The profile bootstrap opts out of the redirect (skipAuthRedirect) so an
+// anonymous visitor on a public page is not bounced to /login.
 api.interceptors.response.use(
-  (response) => response,
+  (response) => {
+    // Sign-in rotates the CSRF token; the body carries the new value so the
+    // cross-site frontend can keep echoing it.
+    rememberCsrfToken(response.data?.csrfToken)
+    return response
+  },
   async (error) => {
     const originalRequest = error.config
 
     if (
       error.response?.status === 401 &&
+      originalRequest &&
       !originalRequest._retry &&
-      Cookies.get(SESSION_HINT)
+      shouldAttemptRefresh(originalRequest)
     ) {
       originalRequest._retry = true
 
       try {
-        const csrf = await ensureCsrfToken()
-        await axios.post(
-          `${API_URL}/auth/token/refresh/`,
-          {},
-          {
-            withCredentials: true,
-            headers: csrf ? { 'X-CSRFToken': csrf } : {},
-          }
-        )
+        await refreshSession()
         // New access cookie is set — replay the original request.
         return api(originalRequest)
       } catch (refreshError) {
-        // Session is dead: clear the hint and send the user to login.
-        Cookies.remove(SESSION_HINT)
-        window.location.href = '/login'
+        // Session is dead. A bootstrap probe stays silent; normal protected
+        // calls send the user to the login page.
+        if (
+          !originalRequest.skipAuthRedirect &&
+          typeof window !== 'undefined'
+        ) {
+          window.location.href = '/login'
+        }
         return Promise.reject(refreshError)
       }
     }
@@ -105,7 +185,12 @@ export const authAPI = {
   register: (data) => api.post('/auth/register/', data),
   login: (data) => api.post('/auth/login/', data),
   // Blacklists the refresh cookie and clears the HttpOnly pair server side.
-  logout: () => api.post('/auth/logout/', {}),
+  logout: () =>
+    api.post('/auth/logout/', {}).then((response) => {
+      // The next session bootstraps a fresh CSRF token.
+      clearCsrfTokenCache()
+      return response
+    }),
   // Phase 8: the backend route is /verify-email/<uidb64>/<token>/ — both
   // parts are path segments (the old single-token call 404'd on every link).
   verifyEmail: (uidb64, token) =>
@@ -122,7 +207,7 @@ export const authAPI = {
   verifyPhone: (data) => api.post('/auth/phone/verify/', data),
   // Phase 8: Google/Facebook sign-in (tokens verified server-side).
   socialLogin: (data) => api.post('/auth/social/', data),
-  getProfile: () => api.get('/auth/profile/'),
+  getProfile: (config = {}) => api.get('/auth/profile/', config),
   updateProfile: (data) => api.put('/auth/profile/', data),
   changePassword: (data) => api.post('/auth/change-password/', data),
 }
@@ -269,10 +354,12 @@ export const trustAPI = {
   // Derived from approved verification rows, never a mutable user flag.
   reputation: (userId) => api.get(`/trust/sellers/${userId}/reputation/`),
   // Seller-facing verification: submit an ID / commercial register and read
-  // the current status (PENDING / APPROVED / REJECTED + reason).
+  // the current status (PENDING / APPROVED / REJECTED + reason). Identity
+  // documents are sent as multipart to the private storage endpoint; they
+  // never pass through the public listing-media bucket.
   myVerifications: () => api.get('/trust/verification/'),
-  submitIdentity: (data) => api.post('/trust/verification/', data),
-  submitStore: (data) => api.post('/trust/store-verification/', data),
+  submitIdentity: (data) => postWrite('/trust/verification/', data),
+  submitStore: (data) => postWrite('/trust/store-verification/', data),
   // Appeals: a rejected listing, a hidden review or a suspended account.
   appeals: () => api.get('/trust/appeals/'),
   createAppeal: (data) => api.post('/trust/appeals/', data),

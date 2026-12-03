@@ -139,9 +139,7 @@ class Command(BaseCommand):
         # the seller's phone on, and negotiate. It is deliberately *not* a
         # store product, so the UI offers chat/offers instead of checkout.
         negotiable = (
-            Product.objects.filter(seller=seller, name=NEGOTIABLE_NAME)
-            .order_by("pk")
-            .first()
+            Product.objects.filter(seller=seller, name=NEGOTIABLE_NAME).order_by("pk").first()
         )
         if negotiable is None:
             negotiable = Product(seller=seller, name=NEGOTIABLE_NAME)

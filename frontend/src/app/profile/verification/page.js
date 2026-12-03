@@ -17,7 +17,7 @@ import toast from 'react-hot-toast'
 import LoadingSpinner from '../../../components/common/LoadingSpinner'
 import SellerBadge from '../../../components/trust/SellerBadge'
 import { useAuth } from '../../../context/AuthContext'
-import { mediaAPI, trustAPI } from '../../../lib/api'
+import { trustAPI } from '../../../lib/api'
 import { apiErrorMessage } from '../../../lib/errors'
 
 const ID_TYPES = ['ID_CARD', 'PASSPORT', 'DRIVING_LICENSE']
@@ -45,8 +45,9 @@ function StatusPill({ status, t }) {
  *
  * Everything here is a *submission*: the badge is granted only after a staff
  * member approves the row, so this page never claims a verification is live.
- * The private document photo is uploaded through the Phase 14 media pipeline
- * and referenced by id, never sent as base64 in the JSON body.
+ * The private document photo is sent as multipart on submit (not through the
+ * public listing-media pipeline) and stored in the private bucket/volume; it
+ * is never publicly readable and never referenced by a shareable URL.
  */
 export default function VerificationPage() {
   const t = useTranslations('trust.verification')
@@ -57,14 +58,15 @@ export default function VerificationPage() {
 
   const [documentType, setDocumentType] = useState('ID_CARD')
   const [documentNumber, setDocumentNumber] = useState('')
-  const [imageId, setImageId] = useState(null)
-  const [uploading, setUploading] = useState(false)
+  const [documentFile, setDocumentFile] = useState(null)
 
   const [showStore, setShowStore] = useState(false)
   const [commercialRegister, setCommercialRegister] = useState('')
   const [nif, setNif] = useState('')
+  const [storeFile, setStoreFile] = useState(null)
 
   const fileRef = useRef(null)
+  const storeFileRef = useRef(null)
 
   const load = useCallback(() => {
     trustAPI
@@ -106,37 +108,28 @@ export default function VerificationPage() {
     )
   }
 
-  const uploadPhoto = async (event) => {
+  const selectPhoto = (event) => {
     const file = event.target.files?.[0]
-    if (!file) return
-    setUploading(true)
-    try {
-      const response = await mediaAPI.upload(file)
-      setImageId(response.data.id)
-    } catch (error) {
-      toast.error(apiErrorMessage(error, t('submitError')))
-    } finally {
-      setUploading(false)
-      if (fileRef.current) fileRef.current.value = ''
-    }
+    setDocumentFile(file || null)
   }
 
   const submitIdentity = async (event) => {
     event.preventDefault()
-    if (!imageId) {
+    if (!documentFile) {
       toast.error(t('photo'))
       return
     }
     setBusy(true)
     try {
-      await trustAPI.submitIdentity({
-        document_image_id: imageId,
-        document_type: documentType,
-        document_number: documentNumber,
-      })
+      const body = new FormData()
+      body.append('document_upload', documentFile)
+      body.append('document_type', documentType)
+      body.append('document_number', documentNumber)
+      await trustAPI.submitIdentity(body)
       toast.success(t('submitted'))
-      setImageId(null)
+      setDocumentFile(null)
       setDocumentNumber('')
+      if (fileRef.current) fileRef.current.value = ''
       load()
     } catch (error) {
       toast.error(apiErrorMessage(error, t('submitError')))
@@ -145,17 +138,29 @@ export default function VerificationPage() {
     }
   }
 
+  const selectStorePhoto = (event) => {
+    const file = event.target.files?.[0]
+    setStoreFile(file || null)
+  }
+
   const submitStore = async (event) => {
     event.preventDefault()
+    if (!storeFile) {
+      toast.error(t('photo'))
+      return
+    }
     setBusy(true)
     try {
-      await trustAPI.submitStore({
-        commercial_register_number: commercialRegister,
-        nif_number: nif,
-      })
+      const body = new FormData()
+      body.append('document_upload', storeFile)
+      body.append('commercial_register_number', commercialRegister)
+      body.append('nif_number', nif)
+      await trustAPI.submitStore(body)
       toast.success(t('storeSubmitted'))
       setCommercialRegister('')
       setNif('')
+      setStoreFile(null)
+      if (storeFileRef.current) storeFileRef.current.value = ''
       setShowStore(false)
       load()
     } catch (error) {
@@ -274,7 +279,7 @@ export default function VerificationPage() {
                 ref={fileRef}
                 type="file"
                 accept="image/jpeg,image/png,image/webp"
-                onChange={uploadPhoto}
+                onChange={selectPhoto}
                 className="hidden"
                 id="verification-photo"
               />
@@ -283,11 +288,12 @@ export default function VerificationPage() {
                 className="inline-flex cursor-pointer items-center gap-2 rounded-lg border border-gray-300 px-4 py-2 text-sm font-medium text-gray-700 hover:bg-gray-50"
               >
                 <Upload className="h-4 w-4" />
-                {uploading ? t('uploading') : t('upload')}
+                {t('upload')}
               </label>
-              {imageId && (
+              {documentFile && (
                 <span className="inline-flex items-center gap-1 text-sm text-emerald-600">
-                  <CheckCircle className="h-4 w-4" />#{imageId}
+                  <CheckCircle className="h-4 w-4" />
+                  {documentFile.name}
                 </span>
               )}
             </div>
@@ -296,7 +302,7 @@ export default function VerificationPage() {
 
           <button
             type="submit"
-            disabled={busy || uploading}
+            disabled={busy}
             className="rounded-xl bg-primary px-5 py-3 text-sm font-semibold text-white hover:bg-primary-600 disabled:opacity-60"
           >
             {busy ? t('submitting') : t('submit')}
@@ -334,6 +340,37 @@ export default function VerificationPage() {
                 maxLength={64}
               />
             </label>
+
+            <div>
+              <span className="mb-1 block text-sm font-medium text-gray-700">
+                {t('photo')}
+              </span>
+              <div className="flex flex-wrap items-center gap-3">
+                <input
+                  ref={storeFileRef}
+                  type="file"
+                  accept="image/jpeg,image/png,image/webp"
+                  onChange={selectStorePhoto}
+                  className="hidden"
+                  id="store-verification-photo"
+                />
+                <label
+                  htmlFor="store-verification-photo"
+                  className="inline-flex cursor-pointer items-center gap-2 rounded-lg border border-gray-300 px-4 py-2 text-sm font-medium text-gray-700 hover:bg-gray-50"
+                >
+                  <Upload className="h-4 w-4" />
+                  {t('upload')}
+                </label>
+                {storeFile && (
+                  <span className="inline-flex items-center gap-1 text-sm text-emerald-600">
+                    <CheckCircle className="h-4 w-4" />
+                    {storeFile.name}
+                  </span>
+                )}
+              </div>
+              <p className="mt-1 text-xs text-gray-400">{t('photoHint')}</p>
+            </div>
+
             <div className="flex gap-2">
               <button
                 type="submit"

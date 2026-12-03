@@ -29,6 +29,13 @@ urlpatterns = [
         views.AdminVerificationActionView.as_view(),
         name="admin-verification-action",
     ),
+    # Staff-only stream for private documents. The storage classes generate
+    # this URL, so it is never a public link.
+    path(
+        "admin/verification-documents/<path:name>/",
+        views.PrivateDocumentView.as_view(),
+        name="private-document",
+    ),
     path("admin/reports/", views.AdminReportListView.as_view(), name="admin-report-list"),
     path(
         "admin/reports/<int:pk>/action/",

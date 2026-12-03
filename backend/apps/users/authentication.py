@@ -10,6 +10,7 @@
 
 from rest_framework import authentication, exceptions
 from rest_framework_simplejwt.authentication import JWTAuthentication
+from rest_framework_simplejwt.exceptions import TokenError
 
 from .cookies import ACCESS_COOKIE
 
@@ -33,8 +34,21 @@ class CookieJWTAuthentication(JWTAuthentication):
         if not raw_token:
             return None
 
-        validated_token = self.get_validated_token(raw_token)
-        user = self.get_user(validated_token)
+        try:
+            validated_token = self.get_validated_token(raw_token)
+            user = self.get_user(validated_token)
+        except (TokenError, exceptions.AuthenticationFailed):
+            # The browser attaches this cookie to *every* request to the API,
+            # including anonymous pages and the endpoints that repair the
+            # session. Raising here made an expired/invalid access cookie turn
+            # `/auth/csrf/`, login and the public catalogue into 401s, so a
+            # reloaded tab could never refresh (and a visitor could not sign
+            # back in). Treat a bad ambient cookie as anonymous: a protected
+            # view still rejects it via IsAuthenticated, while a public view
+            # proceeds without a user. Bearer callers above keep the precise
+            # 401 because they explicitly presented the token.
+            return None
+
         self.enforce_csrf(request)
         return (user, validated_token)
 

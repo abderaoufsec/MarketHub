@@ -57,6 +57,7 @@ coverage.xml
 # Static collected output (run `manage.py collectstatic` on deploy)
 backend/staticfiles/
 backend/media/
+backend/private_media/
 *.log
 
 # SQLite fallback databases (dev/test only)

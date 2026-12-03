@@ -97,10 +97,14 @@ def _start_session(request, user, *, method: str, **audit_details) -> Response:
     user.save(update_fields=["last_login"])
     record_auth_event(request, AuthEvent.LOGIN_SUCCESS, user=user, method=method, **audit_details)
     # Prime the CSRF cookie so the very first unsafe request from the SPA has
-    # a token to echo (the frontend also lazily fetches /auth/csrf/).
-    get_token(request)
+    # a token to echo (the frontend also lazily fetches /auth/csrf/). The same
+    # token goes in the body: the cross-site frontend cannot read the cookie.
+    csrf = get_token(request)
 
-    response = Response({"user": UserSerializer(user).data}, status=status.HTTP_200_OK)
+    response = Response(
+        {"user": UserSerializer(user).data, "csrfToken": csrf},
+        status=status.HTTP_200_OK,
+    )
     set_auth_cookies(response, refresh.access_token, refresh)
     return response
 
@@ -422,13 +426,20 @@ class CookieTokenRefreshView(TokenRefreshView):
 @api_view(["GET"])
 @permission_classes([AllowAny])
 def csrf_token(request):
-    """Ensure the double-submit CSRF cookie exists and return nothing else.
+    """Ensure the double-submit CSRF cookie exists and return the token.
 
-    The frontend calls this before its first unsafe request when ``csrftoken``
-    is missing (login also primes it).
+    The frontend calls this before its first unsafe request when it has no
+    token yet (login also primes it). The token is also returned in the body
+    because the deployed API lives on a different site (Render) from the
+    frontend (Vercel): browser rules let ``fetch``/axios *send* a cross-site
+    cookie, but not *read* it, so this JSON is how the SPA obtains the value
+    to echo in ``X-CSRFToken``.
     """
-    get_token(request)
-    return Response({"detail": "CSRF cookie set"}, status=status.HTTP_200_OK)
+    token = get_token(request)
+    return Response(
+        {"csrfToken": token, "detail": "CSRF cookie set"},
+        status=status.HTTP_200_OK,
+    )
 
 
 # ---------------------------------------------------------------------------

@@ -4,6 +4,7 @@ import pytest
 from django.contrib.auth import get_user_model
 from django.contrib.auth.tokens import default_token_generator
 from django.core import mail
+from django.test import override_settings
 from django.utils.encoding import force_bytes
 from django.utils.http import urlsafe_base64_encode
 
@@ -18,6 +19,8 @@ LOGIN_URL = "/api/v1/auth/login/"
 LOGOUT_URL = "/api/v1/auth/logout/"
 REFRESH_URL = "/api/v1/auth/token/refresh/"
 PROFILE_URL = "/api/v1/auth/profile/"
+CSRF_URL = "/api/v1/auth/csrf/"
+PRODUCTS_URL = "/api/v1/products/"
 
 VALID_PASSWORD = "S3cure!Passw0rd"
 
@@ -117,6 +120,9 @@ def test_login_returns_user_and_httponly_cookies(api_client):
     # Readable session flag + primed CSRF cookie for the SPA's first write.
     assert response.cookies["mh_session"].value == "1"
     assert "csrftoken" in response.cookies
+    # The token is also in the body: a cross-site frontend cannot read the
+    # API-origin cookie, so this is how it obtains the value to echo.
+    assert len(response.data["csrfToken"]) == 64  # unmasked token; cookie holds the masked secret
 
 
 def test_cookie_session_can_call_profile(api_client):
@@ -216,6 +222,85 @@ def test_logout_clears_the_session_cookies(api_client):
     assert api_client.get("/api/v1/auth/profile/").status_code == 401
 
 
+@override_settings(AUTH_COOKIE_SECURE=True, AUTH_COOKIE_SAMESITE="None")
+def test_logout_deletes_cookies_with_the_cross_site_attributes(api_client):
+    """A cross-site browser ignores a deletion that is not SameSite=None; Secure."""
+    UserFactory(email="cross-site@example.com")
+    login = api_client.post(
+        LOGIN_URL,
+        {"email": "cross-site@example.com", "password": "Str0ng!Passw0rd"},
+        format="json",
+    )
+    assert login.status_code == 200
+
+    response = api_client.post(LOGOUT_URL, {}, format="json")
+
+    assert response.status_code == 200
+    for name in ("access_token", "refresh_token", "mh_session"):
+        cookie = response.cookies[name]
+        assert cookie.value == ""
+        assert cookie["secure"] is True
+        assert cookie["samesite"] == "None"
+
+
+def test_stale_access_cookie_does_not_block_public_endpoints(api_client):
+    """An expired ambient cookie must not stop the session from being repaired.
+
+    The browser sends `access_token` on every request. If DRF raised on an
+    invalid cookie before the view ran, `/auth/csrf/` returned 401, the refresh
+    request had no CSRF token (403), and login itself was blocked until the
+    user cleared cookies manually.
+    """
+    UserFactory(email="stale-cookie@example.com")
+    api_client.cookies["access_token"] = "not-a-valid-jwt"
+
+    csrf = api_client.get(CSRF_URL)
+    assert csrf.status_code == 200
+    assert csrf.data["csrfToken"]
+
+    products = api_client.get(PRODUCTS_URL)
+    assert products.status_code == 200
+
+    login = api_client.post(
+        LOGIN_URL,
+        {"email": "stale-cookie@example.com", "password": "Str0ng!Passw0rd"},
+        format="json",
+    )
+    assert login.status_code == 200
+    assert login.data["user"]["email"] == "stale-cookie@example.com"
+
+    # Protected views still reject the stale cookie: it is anonymous, not a
+    # free pass.
+    api_client.cookies["access_token"] = "not-a-valid-jwt"
+    assert api_client.get(PROFILE_URL).status_code == 401
+
+
+def test_invalid_access_cookie_still_allows_a_cookie_refresh(api_client):
+    """The repair path must survive the very cookie it is replacing."""
+    UserFactory(email="refresh-stale@example.com")
+    login = api_client.post(
+        LOGIN_URL,
+        {"email": "refresh-stale@example.com", "password": "Str0ng!Passw0rd"},
+        format="json",
+    )
+    assert login.status_code == 200
+    api_client.cookies["access_token"] = "expired-or-corrupt"
+
+    csrf = api_client.get(CSRF_URL)
+    assert csrf.status_code == 200
+
+    refresh = api_client.post(
+        REFRESH_URL,
+        {},
+        format="json",
+        HTTP_X_CSRFTOKEN=csrf.data["csrfToken"],
+    )
+
+    assert refresh.status_code == 200
+    assert api_client.cookies["access_token"].value != "expired-or-corrupt"
+    assert api_client.get(PROFILE_URL).status_code == 200
+
+
 def test_logout_without_session_is_rejected(api_client):
     response = api_client.post(LOGOUT_URL, {}, format="json")
     assert response.status_code == 401
@@ -287,6 +372,8 @@ def test_csrf_endpoint_sets_the_cookie(api_client):
 
     assert response.status_code == 200
     assert "csrftoken" in response.cookies
+    # Body copy for cross-site clients (the cookie is unreadable there).
+    assert len(response.data["csrfToken"]) == 64  # unmasked token; cookie holds the masked secret
 
 
 # ---------------------------------------------------------------------------

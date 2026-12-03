@@ -30,4 +30,20 @@ describe('env config', () => {
       vi.resetModules()
     }
   })
+
+  it('rejects an API URL that is not absolute or misses the version', async () => {
+    vi.resetModules()
+    const previous = process.env.NEXT_PUBLIC_API_URL
+    try {
+      process.env.NEXT_PUBLIC_API_URL = 'markethub-api.onrender.com/api/v1'
+      await expect(import('../lib/env')).rejects.toThrow(/absolute URL/)
+
+      vi.resetModules()
+      process.env.NEXT_PUBLIC_API_URL = 'https://markethub-api.onrender.com'
+      await expect(import('../lib/env')).rejects.toThrow(/version segment/)
+    } finally {
+      process.env.NEXT_PUBLIC_API_URL = previous
+      vi.resetModules()
+    }
+  })
 })

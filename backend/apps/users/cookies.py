@@ -1,9 +1,10 @@
 """HttpOnly cookie plumbing for the JWT session (Phase 7).
 
 The web frontend never sees a token: the access and refresh JWTs live in
-HttpOnly cookies, and a separate non-secret ``mh_session`` flag tells the UI
-whether it is worth attempting a session restore (the tokens themselves are
-unreadable by design).
+HttpOnly cookies. The non-secret ``mh_session`` flag is still set for backward
+compatibility, but the frontend no longer depends on it: in the split-origin
+deployment it belongs to the API origin and is unreadable from the app, so
+session bootstrap probes the profile directly.
 """
 
 from django.conf import settings
@@ -54,7 +55,18 @@ def set_auth_cookies(response, access_token, refresh_token) -> None:
 
 
 def clear_auth_cookies(response) -> None:
-    """Remove every cookie set above (paths must match to actually delete)."""
-    response.delete_cookie(ACCESS_COOKIE, path="/")
-    response.delete_cookie(REFRESH_COOKIE, path=REFRESH_COOKIE_PATH)
-    response.delete_cookie(SESSION_HINT_COOKIE, path="/")
+    """Remove every cookie set above.
+
+    Paths must match to delete a cookie, and the ``Secure``/``SameSite``
+    attributes must match too: browsers reject a cross-site ``Set-Cookie``
+    that is not ``SameSite=None; Secure``, even when it is an expiry. Without
+    this, logout returns 200 but the cookies survive in the split-origin
+    deployment (Vercel frontend + Render API).
+    """
+    # Django 6.1's ``delete_cookie`` has no ``secure`` argument; it derives
+    # ``Secure`` from ``SameSite=None`` (or a ``__Secure-``/``__Host-`` name).
+    # Passing ``secure=`` here raised a TypeError on every logout.
+    kwargs = {"samesite": settings.AUTH_COOKIE_SAMESITE}
+    response.delete_cookie(ACCESS_COOKIE, path="/", **kwargs)
+    response.delete_cookie(REFRESH_COOKIE, path=REFRESH_COOKIE_PATH, **kwargs)
+    response.delete_cookie(SESSION_HINT_COOKIE, path="/", **kwargs)

@@ -3,8 +3,7 @@
 import React, { createContext, useState, useContext, useEffect } from 'react'
 import { authAPI } from '../lib/api'
 import { apiErrorMessage, parseApiError } from '../lib/errors'
-import Cookies from 'js-cookie'
-import { useRouter, usePathname } from 'next/navigation'
+import { useRouter } from 'next/navigation'
 
 const AuthContext = createContext()
 
@@ -31,7 +30,6 @@ export const AuthProvider = ({ children }) => {
   const [user, setUser] = useState(null)
   const [loading, setLoading] = useState(true)
   const router = useRouter()
-  const pathname = usePathname()
 
   useEffect(() => {
     checkAuth()
@@ -39,16 +37,19 @@ export const AuthProvider = ({ children }) => {
 
   const checkAuth = async () => {
     try {
-      // The JWTs are HttpOnly; only the readable session hint tells us a
-      // session may exist. The interceptor refreshes it transparently.
-      const hasSession = Cookies.get('mh_session')
-      if (hasSession) {
-        const response = await authAPI.getProfile()
-        setUser(response.data)
-      }
+      // The JWTs are HttpOnly, and the API's `mh_session` hint lives on a
+      // different origin in the deployed split-site setup, so it is not
+      // readable here. Probe the profile instead: the 401 interceptor will
+      // rotate an expired access token once, and an anonymous visitor simply
+      // stays anonymous. `skipAuthRedirect` keeps the bootstrap probe from
+      // bouncing a public page to /login.
+      const response = await authAPI.getProfile({ skipAuthRedirect: true })
+      setUser(response.data)
     } catch (error) {
-      console.error('Auth check failed:', error)
-      Cookies.remove('mh_session')
+      if (error?.response?.status !== 401) {
+        console.error('Auth check failed:', error)
+      }
+      setUser(null)
     } finally {
       setLoading(false)
     }
@@ -60,7 +61,7 @@ export const AuthProvider = ({ children }) => {
       const { user: userData } = response.data
 
       // Tokens are set as HttpOnly cookies by the server; nothing to store
-      // client side (the `mh_session` hint comes with the same response).
+      // client side.
       setUser(userData)
       return { success: true, user: userData }
     } catch (error) {
@@ -83,9 +84,9 @@ export const AuthProvider = ({ children }) => {
     } catch (error) {
       console.error('Logout error:', error)
     } finally {
-      // Server clears the HttpOnly pair; the readable hint goes here so the
-      // UI never attempts a session restore for a logged-out visitor.
-      Cookies.remove('mh_session')
+      // The server clears the HttpOnly pair (with matching SameSite/Secure
+      // attributes, so cross-site deletion actually happens) and the next
+      // bootstrap probe stays anonymous.
       setUser(null)
       router.push('/')
     }

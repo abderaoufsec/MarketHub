@@ -11,8 +11,14 @@ its conversation/message/listing, so the moderator keeps the original context.
 from __future__ import annotations
 
 from django.conf import settings
+from django.core.files.storage import storages
 from django.db import models
 from django.utils import timezone
+
+
+def private_storage():
+    """Resolved lazily so STORAGES is ready when the field is first used."""
+    return storages["private"]
 
 
 class VerificationKind(models.TextChoices):
@@ -63,6 +69,25 @@ class SellerVerification(models.Model):
         blank=True,
         related_name="verification_selfies",
     )
+    #: Private-storage copies of the same documents. New uploads use these:
+    #: the file never enters the public listing bucket, is never served by
+    #: ``MEDIA_URL``, and is only readable by staff through a signed URL or
+    #: the authenticated download endpoint. ``document_image`` stays for rows
+    #: submitted before this field existed.
+    document_file = models.FileField(
+        upload_to="verification/",
+        storage=private_storage,
+        max_length=255,
+        blank=True,
+        default="",
+    )
+    selfie_file = models.FileField(
+        upload_to="verification/",
+        storage=private_storage,
+        max_length=255,
+        blank=True,
+        default="",
+    )
     document_type = models.CharField(max_length=32, blank=True, default="")
     document_number = models.CharField(max_length=64, blank=True, default="")
     commercial_register_number = models.CharField(max_length=64, blank=True, default="")
@@ -107,6 +132,19 @@ class SellerVerification(models.Model):
     @property
     def is_approved(self) -> bool:
         return self.status == VerificationStatus.APPROVED
+
+    @property
+    def document_url(self) -> str:
+        """Staff-only URL for the private document (signed or view-backed)."""
+        from apps.media.private import private_url
+
+        return private_url(self.document_file.name) if self.document_file else ""
+
+    @property
+    def selfie_url(self) -> str:
+        from apps.media.private import private_url
+
+        return private_url(self.selfie_file.name) if self.selfie_file else ""
 
 
 class BlocklistKind(models.TextChoices):
