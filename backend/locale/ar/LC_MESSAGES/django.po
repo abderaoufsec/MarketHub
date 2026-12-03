@@ -732,6 +732,9 @@ msgstr "عقوبة غير معروفة."
 msgid "Unknown verification status."
 msgstr "حالة توثيق غير معروفة."
 
+msgid "Upload a photo of your commercial register."
+msgstr "ارفع صورة من سجلك التجاري."
+
 msgid "Verify your phone number before submitting an ID."
 msgstr "وثق رقم هاتفك قبل إرسال بطاقة الهوية."
 

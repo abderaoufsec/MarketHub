@@ -4,8 +4,6 @@ from __future__ import annotations
 
 from rest_framework import serializers
 
-from apps.media.models import Image
-from apps.media.serializers import ImageSerializer
 from apps.messaging.models import Report
 from apps.products.models import Product, ProductReview
 from core.i18n import choice_label
@@ -22,19 +20,11 @@ from .models import (
 
 
 class VerificationCreateSerializer(serializers.Serializer):
-    document_image_id = serializers.PrimaryKeyRelatedField(
-        queryset=Image.objects.all(),
-        source="document_image",
-        required=False,
-        allow_null=True,
-    )
-    selfie_image_id = serializers.PrimaryKeyRelatedField(
-        queryset=Image.objects.all(),
-        source="selfie_image",
-        required=False,
-        allow_null=True,
-    )
-    #: Private upload (multipart). Never enters the public media bucket.
+    #: Identity documents are *upload-only*. The old ``document_image_id`` /
+    #: ``selfie_image_id`` fields accepted a public listing-media ``Image`` and
+    #: therefore let an ID land in the publicly routed bucket; they are
+    #: deliberately no longer part of the API. The model keeps the legacy
+    #: foreign keys only so existing rows can be migrated safely.
     document_upload = serializers.FileField(required=False, write_only=True)
     selfie_upload = serializers.FileField(required=False, write_only=True)
     document_type = serializers.CharField(max_length=32, required=False, default="ID_CARD")
@@ -44,14 +34,7 @@ class VerificationCreateSerializer(serializers.Serializer):
     metadata = serializers.JSONField(required=False, default=dict)
 
     def validate(self, attrs):
-        request = self.context.get("request")
-        for field in ("document_image", "selfie_image"):
-            image = attrs.get(field)
-            if image is not None and request is not None and image.owner_id != request.user.pk:
-                raise serializers.ValidationError(
-                    {field.replace("_image", "_image_id"): "That image does not belong to you."}
-                )
-        if attrs.get("document_image") is None and attrs.get("document_upload") is None:
+        if attrs.get("document_upload") is None:
             raise serializers.ValidationError(
                 {"document_upload": "Upload a photo of your ID or passport."}
             )
@@ -59,12 +42,7 @@ class VerificationCreateSerializer(serializers.Serializer):
 
 
 class StoreVerificationCreateSerializer(serializers.Serializer):
-    document_image_id = serializers.PrimaryKeyRelatedField(
-        queryset=Image.objects.all(),
-        source="document_image",
-        required=False,
-        allow_null=True,
-    )
+    #: Commercial registers are private too: see ``VerificationCreateSerializer``.
     document_upload = serializers.FileField(required=False, write_only=True)
     document_type = serializers.CharField(
         max_length=32, required=False, default="COMMERCIAL_REGISTER"
@@ -76,11 +54,9 @@ class StoreVerificationCreateSerializer(serializers.Serializer):
     metadata = serializers.JSONField(required=False, default=dict)
 
     def validate(self, attrs):
-        request = self.context.get("request")
-        image = attrs.get("document_image")
-        if image is not None and request is not None and image.owner_id != request.user.pk:
+        if attrs.get("document_upload") is None:
             raise serializers.ValidationError(
-                {"document_image_id": "That image does not belong to you."}
+                {"document_upload": "Upload a photo of your commercial register."}
             )
         if not (
             (attrs.get("commercial_register_number") or "").strip()
@@ -93,10 +69,16 @@ class StoreVerificationCreateSerializer(serializers.Serializer):
 
 
 class VerificationSerializer(serializers.ModelSerializer):
+    """One verification row.
+
+    The legacy public ``document_image`` / ``selfie_image`` objects are no
+    longer exposed: they point at listing media and therefore at a public URL.
+    Only staff receive a private download URL (a five-minute signed URL or the
+    staff-only stream endpoint).
+    """
+
     status_label = serializers.SerializerMethodField()
     kind_label = serializers.SerializerMethodField()
-    document_image = ImageSerializer(read_only=True)
-    selfie_image = ImageSerializer(read_only=True)
     document_file_url = serializers.SerializerMethodField()
     selfie_file_url = serializers.SerializerMethodField()
     store_name = serializers.CharField(source="store.store_name", read_only=True, allow_null=True)
@@ -113,8 +95,6 @@ class VerificationSerializer(serializers.ModelSerializer):
             "document_number",
             "commercial_register_number",
             "nif_number",
-            "document_image",
-            "selfie_image",
             "document_file_url",
             "selfie_file_url",
             "store",

@@ -69,11 +69,16 @@ def _store_private_upload(upload) -> str:
 
 
 def _replace_private_file(verification: SellerVerification, field: str, upload) -> str:
-    """Swap ``field`` for the new upload, deleting the superseded object."""
+    """Swap ``field`` for the new upload, deleting the superseded object.
+
+    The deletion is deferred until the surrounding transaction commits: storage
+    writes are not transactional, so deleting first would leave the database
+    pointing at a missing file if the row update or commit failed.
+    """
     old_name = getattr(verification, field).name if getattr(verification, field) else ""
     new_name = _store_private_upload(upload)
     if new_name and old_name and old_name != new_name:
-        delete_private_file(old_name)
+        transaction.on_commit(lambda: delete_private_file(old_name))
     return new_name
 
 
@@ -89,8 +94,11 @@ def submit_identity_verification(user, validated_data: dict) -> SellerVerificati
             kind=VerificationKind.IDENTITY,
             defaults={
                 "status": VerificationStatus.PENDING,
-                "document_image": validated_data.get("document_image"),
-                "selfie_image": validated_data.get("selfie_image"),
+                # Legacy public-media references are cleared on resubmission.
+                # The objects themselves stay in storage until the audited
+                # migration/cleanup runs; nothing here deletes public data.
+                "document_image": None,
+                "selfie_image": None,
                 "document_type": validated_data.get("document_type", ""),
                 "document_number": validated_data.get("document_number", ""),
                 "store": None,
@@ -137,13 +145,20 @@ def submit_store_verification(user, validated_data: dict) -> SellerVerification:
             "Provide a commercial register number or a NIF.",
             code="business_document_required",
         )
+    if validated_data.get("document_upload") is None:
+        raise ApiError(
+            "Upload a photo of your commercial register.",
+            code="business_document_required",
+        )
     with transaction.atomic():
         verification, _ = SellerVerification.objects.update_or_create(
             user=user,
             kind=VerificationKind.STORE,
             defaults={
                 "status": VerificationStatus.PENDING,
-                "document_image": validated_data.get("document_image"),
+                # See submit_identity_verification: legacy public refs are
+                # detached, their objects are cleaned up by the migration.
+                "document_image": None,
                 "document_type": validated_data.get("document_type", "COMMERCIAL_REGISTER"),
                 "commercial_register_number": validated_data.get("commercial_register_number", ""),
                 "nif_number": validated_data.get("nif_number", ""),

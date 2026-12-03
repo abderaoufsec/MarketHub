@@ -1,10 +1,13 @@
 """Phase 17: verification, blocklists, reports, appeals and staff tooling."""
 
+import io
 from datetime import timedelta
 from decimal import Decimal
 
 import pytest
+from django.core.files.uploadedfile import SimpleUploadedFile
 from django.utils import timezone
+from PIL import Image as PILImage
 from rest_framework.test import APIClient
 
 from apps.messaging.models import Report
@@ -54,6 +57,13 @@ def phone_verified(user, phone="+213555000111"):
     user.phone_verified_at = timezone.now()
     user.save(update_fields=["phone_number", "phone_verified_at"])
     return user
+
+
+def jpeg_upload(name="id-front.jpg"):
+    """A valid JPEG for the private multipart document field."""
+    buffer = io.BytesIO()
+    PILImage.new("RGB", (320, 240), "white").save(buffer, format="JPEG")
+    return SimpleUploadedFile(name, buffer.getvalue(), content_type="image/jpeg")
 
 
 def classified(seller, **overrides):
@@ -122,41 +132,50 @@ def test_reputation_breakdown_is_transparent():
 # Seller verification workflow
 # ---------------------------------------------------------------------------
 def test_identity_verification_requires_a_verified_phone(buyer_client, buyer):
-    image = ImageFactory(owner=buyer)
-
     response = buyer_client.post(
-        VERIFICATION, {"document_image_id": image.pk, "document_type": "ID_CARD"}, format="json"
+        VERIFICATION,
+        {"document_upload": jpeg_upload(), "document_type": "ID_CARD"},
+        format="multipart",
     )
 
     assert response.status_code == 400
     assert response.data["code"] == "phone_verification_required"
 
 
-def test_identity_verification_cannot_borrow_someone_elses_photo(buyer_client, buyer):
-    image = ImageFactory(owner=UserFactory())
+def test_identity_verification_rejects_the_legacy_public_image_path(buyer_client, buyer):
+    """A listing-media `Image` id must never be an identity document source."""
     phone_verified(buyer)
+    image = ImageFactory(owner=buyer)
 
-    response = buyer_client.post(VERIFICATION, {"document_image_id": image.pk}, format="json")
+    response = buyer_client.post(
+        VERIFICATION, {"document_image_id": image.pk}, format="json"
+    )
 
     assert response.status_code == 400
     assert response.data["code"] == "validation_error"
+    assert "document_upload" in response.data["details"]
+    assert not SellerVerification.objects.filter(user=buyer).exists()
 
 
 def test_verified_identity_is_submitted_pending_and_staff_can_approve(
     buyer_client, buyer, staff_client
 ):
     phone_verified(buyer)
-    image = ImageFactory(owner=buyer)
 
     submitted = buyer_client.post(
         VERIFICATION,
-        {"document_image_id": image.pk, "document_type": "PASSPORT"},
-        format="json",
+        {"document_upload": jpeg_upload("passport.jpg"), "document_type": "PASSPORT"},
+        format="multipart",
     )
 
     assert submitted.status_code == 201
     assert submitted.data["status"] == "PENDING"
     assert tier_for_user(buyer) == "PHONE"
+    # The public-media fields are gone from the response and were not written.
+    assert "document_image" not in submitted.data
+    row = SellerVerification.objects.get(pk=submitted.data["id"])
+    assert row.document_image_id is None
+    assert row.document_file.name.startswith("verification/")
 
     approval = staff_client.post(
         f"{TRUST}/admin/verifications/{submitted.data['id']}/action/",
@@ -174,8 +193,11 @@ def test_rejected_verification_keeps_the_reason_and_can_be_resubmitted(
     buyer_client, buyer, staff_client
 ):
     phone_verified(buyer)
-    image = ImageFactory(owner=buyer)
-    submitted = buyer_client.post(VERIFICATION, {"document_image_id": image.pk}, format="json")
+    submitted = buyer_client.post(
+        VERIFICATION,
+        {"document_upload": jpeg_upload()},
+        format="multipart",
+    )
 
     staff_client.post(
         f"{TRUST}/admin/verifications/{submitted.data['id']}/action/",
@@ -188,16 +210,58 @@ def test_rejected_verification_keeps_the_reason_and_can_be_resubmitted(
     assert mine.data[0]["status"] == "REJECTED"
     assert mine.data[0]["rejection_reason"] == "Document is blurry."
 
-    resubmitted = buyer_client.post(VERIFICATION, {"document_image_id": image.pk}, format="json")
+    resubmitted = buyer_client.post(
+        VERIFICATION,
+        {"document_upload": jpeg_upload("passport-2.jpg")},
+        format="multipart",
+    )
     assert resubmitted.status_code == 201
     assert resubmitted.data["status"] == "PENDING"
 
 
-def test_store_verification_needs_a_store_and_a_business_number(buyer_client, buyer):
-    response = buyer_client.post(STORE_VERIFICATION, {"nif_number": "123"}, format="json")
+def test_store_verification_requires_a_private_document(buyer_client, buyer):
+    phone_verified(buyer)
+    response = buyer_client.post(
+        STORE_VERIFICATION,
+        {"commercial_register_number": "RC-1", "nif_number": "123"},
+        format="json",
+    )
+
+    assert response.status_code == 400
+    assert response.data["code"] == "validation_error"
+    assert "document_upload" in response.data["details"]
+
+
+def test_store_verification_needs_a_store_and_a_business_number(seller_client, seller):
+    phone_verified(seller)
+    response = seller_client.post(
+        STORE_VERIFICATION,
+        {
+            "document_upload": jpeg_upload("register.jpg"),
+            "nif_number": "123",
+        },
+        format="multipart",
+    )
 
     assert response.status_code == 400
     assert response.data["code"] == "store_required"
+
+
+def test_store_verification_stores_its_document_privately(seller_client, seller, store):
+    phone_verified(seller)
+    response = seller_client.post(
+        STORE_VERIFICATION,
+        {
+            "document_upload": jpeg_upload("register.jpg"),
+            "commercial_register_number": "RC-1",
+        },
+        format="multipart",
+    )
+
+    assert response.status_code == 201, response.data
+    row = SellerVerification.objects.get(pk=response.data["id"])
+    assert row.document_file.name.startswith("verification/")
+    assert row.document_image_id is None
 
 
 def test_only_staff_can_open_the_moderation_queue(buyer_client):

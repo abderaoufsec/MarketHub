@@ -16,15 +16,28 @@ two storages never share a location.
 
 from __future__ import annotations
 
+import logging
+
 from django.conf import settings
 from django.conf import settings as settings_module
 from django.core.files.storage import FileSystemStorage
-from django.urls import reverse
+from django.urls import NoReverseMatch, reverse
+
+logger = logging.getLogger(__name__)
 
 
 def staff_download_url(name: str) -> str:
-    """The authenticated endpoint that streams one private object."""
-    return reverse("trust:private-document", kwargs={"name": name})
+    """The authenticated endpoint that streams one private object.
+
+    ``core.urls`` includes the API under the ``v1`` namespace (and trust has
+    no separate ``app_name``), so the registered name is
+    ``v1:private-document``. Keep an un-namespaced fallback for tests or a
+    future router change, mirroring ``apps.media.storage``.
+    """
+    try:
+        return reverse("v1:private-document", kwargs={"name": name})
+    except NoReverseMatch:  # pragma: no cover - only if the include changes
+        return reverse("private-document", kwargs={"name": name})
 
 
 class PrivateFileSystemStorage(FileSystemStorage):
@@ -86,6 +99,10 @@ def private_url(name: str) -> str:
     try:
         return storages["private"].url(name)
     except Exception:  # a broken bucket must not 500 a page
+        logger.warning(
+            "Private storage could not generate a URL; using the staff endpoint",
+            exc_info=True,
+        )
         return staff_download_url(name)
 
 

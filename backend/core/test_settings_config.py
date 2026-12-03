@@ -5,6 +5,7 @@ AUTH_USER_MODEL declaration, and insecure ``DB_PASSWORD``/``SECRET_KEY``
 defaults baked into the source.
 """
 
+import re
 from pathlib import Path
 
 import pytest
@@ -102,6 +103,15 @@ def test_https_posture_relaxes_for_local_dev():
     assert dev["CSRF_COOKIE_SECURE"] is False
     assert dev["SECURE_HSTS_SECONDS"] == 0
     assert dev["AUTH_COOKIE_SECURE"] is False
+
+
+def test_health_check_is_exempt_from_the_https_redirect():
+    """Render's probe may not send X-Forwarded-Proto; /healthz/ must still answer."""
+    # Django matches SECURE_REDIRECT_EXEMPT against request.path without the
+    # leading slash.
+    assert any(
+        re.match(pattern, "healthz/") for pattern in settings.SECURE_REDIRECT_EXEMPT
+    )
 
 
 def test_hardened_headers_are_on_regardless_of_debug():

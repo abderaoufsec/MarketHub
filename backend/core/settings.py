@@ -311,6 +311,12 @@ CSRF_COOKIE_SAMESITE = env_str("CSRF_COOKIE_SAMESITE", "Lax" if DEBUG else "None
 if env_bool("USE_X_FORWARDED_PROTO", default=not DEBUG):
     SECURE_PROXY_SSL_HEADER = ("HTTP_X_FORWARDED_PROTO", "https")
 
+# The Render health probe talks to the container directly and may not send the
+# browser-style X-Forwarded-Proto header. Without this exemption
+# SECURE_SSL_REDIRECT answers 301 before the view runs, so the probe never sees
+# the readiness body. The endpoint exposes only {"status": "ok"|"unavailable"}.
+SECURE_REDIRECT_EXEMPT = [r"^healthz/$"]
+
 # Cross-origin cookie auth (Phase 7): the Next.js origin must be trusted for
 # Django's Origin/Referer CSRF check on unsafe requests.
 CSRF_TRUSTED_ORIGINS = env_list(

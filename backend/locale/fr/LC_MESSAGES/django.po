@@ -733,6 +733,9 @@ msgstr "Sanction inconnue."
 msgid "Unknown verification status."
 msgstr "Statut de vérification inconnu."
 
+msgid "Upload a photo of your commercial register."
+msgstr "Téléversez une photo de votre registre de commerce."
+
 msgid "Verify your phone number before submitting an ID."
 msgstr "Vérifiez votre numéro de téléphone avant d’envoyer une pièce d’identité."
 
