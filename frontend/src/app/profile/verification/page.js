@@ -63,8 +63,10 @@ export default function VerificationPage() {
   const [showStore, setShowStore] = useState(false)
   const [commercialRegister, setCommercialRegister] = useState('')
   const [nif, setNif] = useState('')
+  const [storeFile, setStoreFile] = useState(null)
 
   const fileRef = useRef(null)
+  const storeFileRef = useRef(null)
 
   const load = useCallback(() => {
     trustAPI
@@ -136,17 +138,29 @@ export default function VerificationPage() {
     }
   }
 
+  const selectStorePhoto = (event) => {
+    const file = event.target.files?.[0]
+    setStoreFile(file || null)
+  }
+
   const submitStore = async (event) => {
     event.preventDefault()
+    if (!storeFile) {
+      toast.error(t('photo'))
+      return
+    }
     setBusy(true)
     try {
-      await trustAPI.submitStore({
-        commercial_register_number: commercialRegister,
-        nif_number: nif,
-      })
+      const body = new FormData()
+      body.append('document_upload', storeFile)
+      body.append('commercial_register_number', commercialRegister)
+      body.append('nif_number', nif)
+      await trustAPI.submitStore(body)
       toast.success(t('storeSubmitted'))
       setCommercialRegister('')
       setNif('')
+      setStoreFile(null)
+      if (storeFileRef.current) storeFileRef.current.value = ''
       setShowStore(false)
       load()
     } catch (error) {
@@ -326,6 +340,37 @@ export default function VerificationPage() {
                 maxLength={64}
               />
             </label>
+
+            <div>
+              <span className="mb-1 block text-sm font-medium text-gray-700">
+                {t('photo')}
+              </span>
+              <div className="flex flex-wrap items-center gap-3">
+                <input
+                  ref={storeFileRef}
+                  type="file"
+                  accept="image/jpeg,image/png,image/webp"
+                  onChange={selectStorePhoto}
+                  className="hidden"
+                  id="store-verification-photo"
+                />
+                <label
+                  htmlFor="store-verification-photo"
+                  className="inline-flex cursor-pointer items-center gap-2 rounded-lg border border-gray-300 px-4 py-2 text-sm font-medium text-gray-700 hover:bg-gray-50"
+                >
+                  <Upload className="h-4 w-4" />
+                  {t('upload')}
+                </label>
+                {storeFile && (
+                  <span className="inline-flex items-center gap-1 text-sm text-emerald-600">
+                    <CheckCircle className="h-4 w-4" />
+                    {storeFile.name}
+                  </span>
+                )}
+              </div>
+              <p className="mt-1 text-xs text-gray-400">{t('photoHint')}</p>
+            </div>
+
             <div className="flex gap-2">
               <button
                 type="submit"

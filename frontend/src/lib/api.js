@@ -13,10 +13,51 @@ const api = axios.create({
 })
 
 const SAFE_METHODS = new Set(['get', 'head', 'options', 'trace'])
-// Readable session flag set by the backend next to the HttpOnly JWT cookies.
-// The tokens themselves are unreadable by design (Phase 7); this only tells
-// the client whether a session restore is worth attempting.
-const SESSION_HINT = 'mh_session'
+// Endpoints whose 401 means "the submitted credentials are wrong", not "the
+// access token expired". Refreshing after a failed login would mask the real
+// error (invalid_credentials) with a refresh failure.
+const AUTH_NO_REFRESH = new Set([
+  '/auth/login/',
+  '/auth/register/',
+  '/auth/verify-email/resend/',
+  '/auth/password/forgot/',
+  '/auth/password/reset/',
+  '/auth/phone/otp/',
+  '/auth/phone/login/',
+  '/auth/phone/reset/',
+  '/auth/social/',
+])
+
+function shouldAttemptRefresh(config) {
+  if (!config || config.skipAuthRefresh) return false
+  const url = config.url || ''
+  if (AUTH_NO_REFRESH.has(url)) return false
+  if (url.startsWith('/auth/verify-email/')) return false
+  return true
+}
+
+// One refresh at a time: the backend rotates and blacklists the refresh token,
+// so concurrent 401s must share the same rotation.
+let refreshPromise = null
+
+function refreshSession() {
+  if (!refreshPromise) {
+    refreshPromise = (async () => {
+      const csrf = await ensureCsrfToken()
+      await axios.post(
+        `${API_URL}/auth/token/refresh/`,
+        {},
+        {
+          withCredentials: true,
+          headers: csrf ? { 'X-CSRFToken': csrf } : {},
+        }
+      )
+    })().finally(() => {
+      refreshPromise = null
+    })
+  }
+  return refreshPromise
+}
 
 /**
  * Make sure a usable double-submit CSRF token is available and return it.
@@ -94,8 +135,10 @@ api.interceptors.request.use(async (config) => {
 })
 
 // Response interceptor: on 401, rotate the refresh cookie once and retry.
-// Only attempted when the session hint says someone is logged in, so public
-// pages for anonymous visitors never trigger a refresh round-trip.
+// The `mh_session` cookie cannot be used as a gate: it belongs to the API
+// origin in the deployed split-site setup and is invisible to this origin.
+// The profile bootstrap opts out of the redirect (skipAuthRedirect) so an
+// anonymous visitor on a public page is not bounced to /login.
 api.interceptors.response.use(
   (response) => {
     // Sign-in rotates the CSRF token; the body carries the new value so the
@@ -108,27 +151,25 @@ api.interceptors.response.use(
 
     if (
       error.response?.status === 401 &&
+      originalRequest &&
       !originalRequest._retry &&
-      Cookies.get(SESSION_HINT)
+      shouldAttemptRefresh(originalRequest)
     ) {
       originalRequest._retry = true
 
       try {
-        const csrf = await ensureCsrfToken()
-        await axios.post(
-          `${API_URL}/auth/token/refresh/`,
-          {},
-          {
-            withCredentials: true,
-            headers: csrf ? { 'X-CSRFToken': csrf } : {},
-          }
-        )
+        await refreshSession()
         // New access cookie is set — replay the original request.
         return api(originalRequest)
       } catch (refreshError) {
-        // Session is dead: clear the hint and send the user to login.
-        Cookies.remove(SESSION_HINT)
-        window.location.href = '/login'
+        // Session is dead. A bootstrap probe stays silent; normal protected
+        // calls send the user to the login page.
+        if (
+          !originalRequest.skipAuthRedirect &&
+          typeof window !== 'undefined'
+        ) {
+          window.location.href = '/login'
+        }
         return Promise.reject(refreshError)
       }
     }
@@ -166,7 +207,7 @@ export const authAPI = {
   verifyPhone: (data) => api.post('/auth/phone/verify/', data),
   // Phase 8: Google/Facebook sign-in (tokens verified server-side).
   socialLogin: (data) => api.post('/auth/social/', data),
-  getProfile: () => api.get('/auth/profile/'),
+  getProfile: (config = {}) => api.get('/auth/profile/', config),
   updateProfile: (data) => api.put('/auth/profile/', data),
   changePassword: (data) => api.post('/auth/change-password/', data),
 }

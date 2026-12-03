@@ -28,28 +28,36 @@ describe('Phase 17 trust API clients', () => {
     expect(response.data.title).toBe('Safety centre')
   })
 
-  it('submits identity and store verification separately', async () => {
+  it('submits identity and store documents as private multipart uploads', async () => {
     apiMock.onPost('/trust/verification/').reply(201, { id: 1 })
     apiMock.onPost('/trust/store-verification/').reply(201, { id: 2 })
 
-    await trustAPI.submitIdentity({
-      document_image_id: 9,
-      document_type: 'PASSPORT',
-    })
-    await trustAPI.submitStore({
-      commercial_register_number: 'RC-1',
-      nif_number: '',
-    })
+    const idBody = new FormData()
+    idBody.append('document_upload', new Blob(['id']), 'id.jpg')
+    idBody.append('document_type', 'PASSPORT')
+    await trustAPI.submitIdentity(idBody)
 
-    expect(JSON.parse(apiMock.history.post[0].data)).toEqual({
-      document_image_id: 9,
-      document_type: 'PASSPORT',
-    })
+    const storeBody = new FormData()
+    storeBody.append('document_upload', new Blob(['rc']), 'rc.jpg')
+    storeBody.append('commercial_register_number', 'RC-1')
+    storeBody.append('nif_number', '')
+    await trustAPI.submitStore(storeBody)
+
+    // The legacy public `document_image_id` is gone from the client contract;
+    // documents only travel as multipart to the private endpoint.
+    expect(apiMock.history.post[0].data instanceof FormData).toBe(true)
+    expect(apiMock.history.post[0].data.get('document_upload').name).toBe(
+      'id.jpg'
+    )
+    expect(apiMock.history.post[0].data.get('document_image_id')).toBeNull()
+    expect(apiMock.history.post[0].headers['Content-Type']).toBe(
+      'multipart/form-data'
+    )
     expect(apiMock.history.post[1].url).toBe('/trust/store-verification/')
-    expect(JSON.parse(apiMock.history.post[1].data)).toEqual({
-      commercial_register_number: 'RC-1',
-      nif_number: '',
-    })
+    expect(apiMock.history.post[1].data instanceof FormData).toBe(true)
+    expect(apiMock.history.post[1].data.get('commercial_register_number')).toBe(
+      'RC-1'
+    )
   })
 
   it('files an appeal with the right target key', async () => {

@@ -1,7 +1,7 @@
 import React from 'react'
 import { render, screen, waitFor } from '@testing-library/react'
 import Cookies from 'js-cookie'
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
 
 // Mock the API layer before importing the context (ESM imports are hoisted).
 vi.mock('../lib/api', () => ({
@@ -48,11 +48,8 @@ const USER = { id: 1, email: 'buyer@example.com', is_seller: false }
 
 beforeEach(() => {
   vi.clearAllMocks()
-  Cookies.remove('mh_session')
-})
-
-afterEach(() => {
-  Cookies.remove('mh_session')
+  // Anonymous by default; tests that restore a session override this.
+  authAPI.getProfile.mockRejectedValue({ response: { status: 401 } })
 })
 
 describe('useAuth', () => {
@@ -66,18 +63,20 @@ describe('useAuth', () => {
 })
 
 describe('AuthProvider session restore', () => {
-  it('stays anonymous and finishes loading without a session hint', async () => {
+  it('probes the profile on mount even without a readable session cookie', async () => {
     renderAuth()
 
     await waitFor(() =>
       expect(screen.getByTestId('loading')).toHaveTextContent('false')
     )
     expect(screen.getByTestId('user')).toHaveTextContent('anonymous')
-    expect(authAPI.getProfile).not.toHaveBeenCalled()
+    expect(authAPI.getProfile).toHaveBeenCalledTimes(1)
+    // The bootstrap must opt out of the hard redirect: an anonymous visitor
+    // on a public page should stay there.
+    expect(authAPI.getProfile).toHaveBeenCalledWith({ skipAuthRedirect: true })
   })
 
-  it('fetches the profile when the session hint exists', async () => {
-    Cookies.set('mh_session', '1')
+  it('restores the user from the HttpOnly session cookies', async () => {
     authAPI.getProfile.mockResolvedValue({ data: USER })
 
     renderAuth()
@@ -89,9 +88,8 @@ describe('AuthProvider session restore', () => {
     expect(latestAuth.isAuthenticated).toBe(true)
   })
 
-  it('drops a stale session hint when the profile fetch fails', async () => {
-    Cookies.set('mh_session', '1')
-    authAPI.getProfile.mockRejectedValue(new Error('401'))
+  it('stays anonymous when the profile probe returns 401', async () => {
+    authAPI.getProfile.mockRejectedValue({ response: { status: 401 } })
 
     renderAuth()
 
@@ -99,7 +97,6 @@ describe('AuthProvider session restore', () => {
       expect(screen.getByTestId('loading')).toHaveTextContent('false')
     )
     expect(screen.getByTestId('user')).toHaveTextContent('anonymous')
-    expect(Cookies.get('mh_session')).toBeUndefined()
   })
 })
 
@@ -179,8 +176,7 @@ describe('login', () => {
 })
 
 describe('logout', () => {
-  it('clears the session hint, resets the user and navigates home', async () => {
-    Cookies.set('mh_session', '1')
+  it('resets the user and navigates home', async () => {
     authAPI.getProfile.mockResolvedValue({ data: USER })
     authAPI.logout.mockResolvedValue({})
     renderAuth()
@@ -192,7 +188,6 @@ describe('logout', () => {
 
     // No refresh token argument any more: the server reads the HttpOnly cookie.
     expect(authAPI.logout).toHaveBeenCalledWith()
-    expect(Cookies.get('mh_session')).toBeUndefined()
     expect(mockPush).toHaveBeenCalledWith('/')
     await waitFor(() =>
       expect(screen.getByTestId('user')).toHaveTextContent('anonymous')
@@ -200,7 +195,6 @@ describe('logout', () => {
   })
 
   it('still clears local state when the API call fails', async () => {
-    Cookies.set('mh_session', '1')
     authAPI.getProfile.mockResolvedValue({ data: USER })
     authAPI.logout.mockRejectedValue(new Error('offline'))
     const spy = vi.spyOn(console, 'error').mockImplementation(() => {})
@@ -211,7 +205,6 @@ describe('logout', () => {
 
     await latestAuth.logout()
 
-    expect(Cookies.get('mh_session')).toBeUndefined()
     await waitFor(() =>
       expect(screen.getByTestId('user')).toHaveTextContent('anonymous')
     )
@@ -263,7 +256,6 @@ describe('register', () => {
 
 describe('role flags', () => {
   it('exposes isSeller from the user record', async () => {
-    Cookies.set('mh_session', '1')
     authAPI.getProfile.mockResolvedValue({
       data: { ...USER, is_seller: true },
     })
@@ -278,7 +270,6 @@ describe('role flags', () => {
 
 describe('updateProfile', () => {
   it('replaces the cached user with the updated one', async () => {
-    Cookies.set('mh_session', '1')
     authAPI.getProfile.mockResolvedValue({ data: USER })
     authAPI.updateProfile.mockResolvedValue({
       data: { user: { ...USER, first_name: 'Nadia' } },
